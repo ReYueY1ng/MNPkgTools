@@ -116,5 +116,4 @@ mnpkgtools pack mypkg_src --output mypkg.pkg --create --layout block --index-for
 
 ```bash
 cargo test          # 单元测试 + tests/roundtrip.rs（三布局 + wrapped 编码往返、路径穿越负例）
-cd gui && flutter test
 ```
