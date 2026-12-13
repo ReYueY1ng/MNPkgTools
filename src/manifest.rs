@@ -21,8 +21,10 @@ pub const MANIFEST_FORMAT: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Layout {
-    /// `first_res.pkg` / `game_script.pkg`: `[sec1 44B][sec2 12B][names][blocks]`
-    Legacy,
+    /// Block-table layout (`first_res.pkg`, `game_script.pkg`, …). Used by both
+    /// older and current clients; only the index encoding differs.
+    #[serde(alias = "legacy")]
+    Block,
     /// `material_res.pkg`: `[count][28B entries][names]`, data addressed directly.
     Direct28,
     /// `engine_res.pkg`: `[count][44B prelude][28B tail][names]`, data addressed directly.
@@ -32,7 +34,7 @@ pub enum Layout {
 impl Layout {
     pub fn as_str(self) -> &'static str {
         match self {
-            Layout::Legacy => "legacy",
+            Layout::Block => "block",
             Layout::Direct28 => "direct28",
             Layout::Dual44_28 => "dual44_28",
         }
@@ -40,12 +42,45 @@ impl Layout {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "legacy" => Some(Layout::Legacy),
+            "block" | "blocks" | "legacy" => Some(Layout::Block),
             "direct28" | "28b" | "direct" => Some(Layout::Direct28),
             "dual44_28" | "44_28" | "dual" => Some(Layout::Dual44_28),
             _ => None,
         }
     }
+}
+
+/// How the block-table index is encoded inside the archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexFormat {
+    /// One LZ4-wrapped index with the block table inside (current clients).
+    #[default]
+    Inline,
+    /// Block table outside the LZ4-wrapped index (older clients, pkg type 0x40..0x7F).
+    Wrapped,
+}
+
+impl IndexFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IndexFormat::Inline => "inline",
+            IndexFormat::Wrapped => "wrapped",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "inline" | "current" => Some(IndexFormat::Inline),
+            "wrapped" | "outer" | "old" => Some(IndexFormat::Wrapped),
+            _ => None,
+        }
+    }
+}
+
+/// Block size used by current archives when the manifest does not name one.
+pub fn default_block_size() -> u32 {
+    262_144
 }
 
 /// Header + index facts of the source archive.
@@ -54,13 +89,19 @@ pub struct SourceInfo {
     /// Path the archive was read from (as given by the user).
     pub path: String,
     pub file_size: u64,
-    pub field0: u32,
-    pub version: u32,
+    #[serde(rename = "pkg_version", alias = "field0")]
+    pub pkg_version: u32,
+    #[serde(rename = "pkg_type", alias = "version")]
+    pub pkg_type: u32,
     pub index_offset: u32,
     pub index_size: u32,
     pub layout: Layout,
+    #[serde(default)]
+    pub index_format: IndexFormat,
+    #[serde(default = "default_block_size")]
+    pub block_size: u32,
     pub entry_count: usize,
-    /// Legacy layout only: number of compressed blocks in the block table.
+    /// Block layout: number of compressed blocks in the block table.
     pub block_count: usize,
 }
 
@@ -100,10 +141,10 @@ pub struct IndexRaw {
     /// Second 16-byte hash (44-byte records only).
     #[serde(rename = "h2", default, skip_serializing_if = "Option::is_none")]
     pub hash2: Option<String>,
-    /// Flag word: 44B tail / 28B `flags` / legacy sec2 `extra`.
+    /// Flag word: 44B tail / 28B `flags` / block sec2 `extra`.
     #[serde(rename = "f", default, skip_serializing_if = "is_zero")]
     pub flags: u32,
-    /// Legacy layout only: which table the name pointed at (`"sec1"`).
+    /// Block layout only: which table the name pointed at (`"sec1"`).
     #[serde(rename = "t", default, skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
 }
@@ -122,7 +163,7 @@ pub struct ManifestEntry {
     /// Payload bytes written to disk — the size a user sees and the size `pack` checks.
     pub size: u64,
     /// Size field as recorded in the archive index (the stored extent for the
-    /// direct layouts, the payload size for the legacy block layout).
+    /// direct layouts, the payload size for the block layout).
     #[serde(default)]
     pub archive_size: u64,
     /// Relative path the payload was written to; empty when nothing was written.
@@ -212,11 +253,13 @@ mod tests {
             source: SourceInfo {
                 path: "game_script.pkg".into(),
                 file_size: 34128706,
-                field0: 160086,
-                version: 9,
+                pkg_version: 160086,
+                pkg_type: 9,
                 index_offset: 33824291,
                 index_size: 304415,
-                layout: Layout::Legacy,
+                layout: Layout::Block,
+                index_format: IndexFormat::Inline,
+                block_size: default_block_size(),
                 entry_count: 1,
                 block_count: 1,
             },
@@ -234,7 +277,12 @@ mod tests {
                 stored: Stored::Raw,
                 rewritten: true,
                 notes: vec!["'..' component".into()],
-                idx: IndexRaw { hash: "ab".repeat(16), hash2: None, flags: 1, table: None },
+                idx: IndexRaw {
+                    hash: "ab".repeat(16),
+                    hash2: None,
+                    flags: 1,
+                    table: None,
+                },
                 archive_size: 14,
                 compressed: true,
             }],
@@ -247,7 +295,9 @@ mod tests {
         let s = serde_json::to_string(&m).unwrap();
         let back: Manifest = serde_json::from_str(&s).unwrap();
         assert_eq!(back.entries[0].name, "../script/a.lua");
-        assert_eq!(back.source.layout, Layout::Legacy);
+        assert_eq!(back.source.layout, Layout::Block);
+        assert_eq!(back.source.pkg_version, 160086);
+        assert_eq!(back.source.pkg_type, 9);
         assert_eq!(back.entries[0].idx.hash.len(), 32);
         assert!(back.repackable());
     }
@@ -262,9 +312,31 @@ mod tests {
 
     #[test]
     fn layout_names_round_trip() {
-        for l in [Layout::Legacy, Layout::Direct28, Layout::Dual44_28] {
+        for l in [Layout::Block, Layout::Direct28, Layout::Dual44_28] {
             assert_eq!(Layout::parse(l.as_str()), Some(l));
         }
+        assert_eq!(Layout::parse("legacy"), Some(Layout::Block));
         assert_eq!(Layout::parse("nope"), None);
+        for f in [IndexFormat::Inline, IndexFormat::Wrapped] {
+            assert_eq!(IndexFormat::parse(f.as_str()), Some(f));
+        }
+    }
+
+    #[test]
+    fn old_manifest_field_names_still_load() {
+        let text = r#"{
+            "tool":"MNPkgTools","tool_version":"0.1","format":1,
+            "source":{"path":"x","file_size":0,"field0":72679,"version":73,
+                      "index_offset":0,"index_size":0,"layout":"legacy",
+                      "entry_count":0,"block_count":0},
+            "extract":{"raw":true,"decode_textures":false,"images_only":false,"path_mode":"safe"},
+            "entries":[]
+        }"#;
+        let m: Manifest = serde_json::from_str(text).unwrap();
+        assert_eq!(m.source.pkg_version, 72679);
+        assert_eq!(m.source.pkg_type, 73);
+        assert_eq!(m.source.layout, Layout::Block);
+        assert_eq!(m.source.index_format, IndexFormat::Inline);
+        assert_eq!(m.source.block_size, default_block_size());
     }
 }

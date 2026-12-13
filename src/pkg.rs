@@ -5,16 +5,18 @@
 //!
 //! Index layouts (verified against real archives, see docs/re/topics/pkg_loader_internals.md):
 //!
-//! - legacy (`first_res.pkg`, `game_script.pkg`):
+//! - block (`first_res.pkg`, `game_script.pkg`, `common_res.pkg`, …):
 //!   `[sec1_count][44B: hash16|off|size|hash2_16|flags][sec2_count][12B: poff|size|extra]`
 //!   `[name_count][len|name|pad4|val][block_count][8B: uncomp|comp]`
+//!   Older clients (pkg type 0x40..0x7F) keep the block table outside the
+//!   compressed index; [`PkgFile::parse_wrapped_index`] handles that encoding.
 //! - direct28 (`material_res.pkg`):
 //!   `[count][28B: hash16|off|size|flags][name_count][len|name|val]`
 //! - dual44_28 (`engine_res.pkg`):
 //!   `[count][44B prelude until flag==0][28B tail][name_count][len|name|val]`
 //!
 //! Per-entry index fields that are not fully understood (`hash16`, `hash2`,
-//! `flags`, legacy `extra`) are captured verbatim in [`EntryRecord`] so that
+//! `flags`, block `extra`) are captured verbatim in [`EntryRecord`] so that
 //! repacking can write them back unchanged.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -29,7 +31,8 @@ use serde_json::json;
 
 use crate::container::parse_container;
 use crate::manifest::{
-    ExtractOptions, IndexRaw, Layout, Manifest, ManifestEntry, SourceInfo, Stored, MANIFEST_FORMAT,
+    ExtractOptions, IndexFormat, IndexRaw, Layout, Manifest, ManifestEntry, SourceInfo, Stored,
+    MANIFEST_FORMAT,
 };
 use crate::paths::{PathAllocator, SafeName};
 use crate::report::{Reporter, MAX_WARN_LINES};
@@ -49,7 +52,7 @@ pub struct EntryRecord {
     pub hash: [u8; 16],
     pub hash2: [u8; 16],
     pub flags: u32,
-    /// Legacy layout: entry came from the 44-byte (sec1) table.
+    /// Block layout: entry came from the 44-byte (sec1) table.
     pub sec1: bool,
 }
 
@@ -80,8 +83,8 @@ pub struct FileEntry {
     pub name: String,
     pub uncomp_offset: u32,
     pub uncomp_size: u32,
-    /// Bytes the entry occupies in the archive (direct layouts); 0 for legacy,
-    /// where payloads live inside shared compressed blocks.
+    /// Bytes the entry occupies in the archive (direct layouts); 0 for block
+    /// layouts, where payloads live inside shared compressed blocks.
     pub packed_size: u32,
     /// Direct layouts: payload is stored as `[4B uncompressed size][LZ4]`.
     pub compressed: bool,
@@ -92,8 +95,8 @@ pub struct PkgFile {
     path: PathBuf,
     file: Option<File>,
     pub file_size: u64,
-    pub hdr_field0: u32,
-    pub version: u32,
+    pub pkg_version: u32,
+    pub pkg_type: u32,
     pub index_offset: u32,
     pub index_size: u32,
 
@@ -107,6 +110,8 @@ pub struct PkgFile {
 
     direct_layout: bool,
     layout: Option<Layout>,
+    index_format: IndexFormat,
+    block_size: u32,
 
     pub files: Vec<FileEntry>,
 
@@ -125,7 +130,7 @@ fn lz4_decompress_with_header(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Decompressed blocks shared between entries as `Arc`s: a 256 KiB block is
-/// reused by dozens of entries, and copying it per entry dominated legacy
+/// reused by dozens of entries, and copying it per entry dominated block
 /// extraction (110k entries × 256 KiB ≈ 28 GiB of memcpy on `common_res.pkg`).
 struct BlockCache {
     map: HashMap<usize, Arc<Vec<u8>>>,
@@ -136,7 +141,12 @@ struct BlockCache {
 
 impl BlockCache {
     fn new(max_bytes: usize) -> Self {
-        Self { map: HashMap::new(), order: VecDeque::new(), bytes: 0, max_bytes }
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+        }
     }
 
     fn get(&self, bi: usize) -> Option<Arc<Vec<u8>>> {
@@ -151,7 +161,9 @@ impl BlockCache {
             self.bytes += len;
         }
         while self.bytes > self.max_bytes {
-            let Some(old) = self.order.pop_front() else { break };
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
             if let Some(removed) = self.map.remove(&old) {
                 self.bytes = self.bytes.saturating_sub(removed.len());
             }
@@ -192,6 +204,7 @@ fn read_block(
 fn read_entry_from(
     file: &mut File,
     direct: bool,
+    per_entry_lz4: bool,
     files: &[FileEntry],
     blocks: &[(u32, u32)],
     comp_offsets: &[u64],
@@ -242,9 +255,19 @@ fn read_entry_from(
             continue;
         }
         let block = read_block(file, blocks, comp_offsets, cache, bi)?;
-        let from = if start > bstart { (start - bstart) as usize } else { 0 };
+        let from = if start > bstart {
+            (start - bstart) as usize
+        } else {
+            0
+        };
         let to = std::cmp::min((bend - bstart) as usize, (end - bstart) as usize);
         data.extend_from_slice(&block[from..to]);
+    }
+
+    if per_entry_lz4 && entry.compressed {
+        if let Ok(out) = lz4_decompress_with_header(&data) {
+            return Ok((out, true));
+        }
     }
 
     Ok((data, true))
@@ -265,6 +288,7 @@ struct EntryOutcome {
 fn extract_entry(
     file: &mut File,
     direct: bool,
+    per_entry_lz4: bool,
     files: &[FileEntry],
     blocks: &[(u32, u32)],
     comp_offsets: &[u64],
@@ -302,8 +326,14 @@ fn extract_entry(
         // Only --raw resumes: the stored form is then unambiguous.
         let resume = settings.remote.is_some()
             && settings.raw
-            && fs::metadata(&target).map(|m| m.is_file() && m.len() > 0).unwrap_or(false);
-        let written = if resume { Ok(()) } else { fs::write(&target, []) };
+            && fs::metadata(&target)
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false);
+        let written = if resume {
+            Ok(())
+        } else {
+            fs::write(&target, [])
+        };
         match written {
             Ok(()) => {
                 rel_path = safe.rel.clone();
@@ -334,6 +364,7 @@ fn extract_entry(
         match read_entry_from(
             file,
             direct,
+            per_entry_lz4,
             files,
             blocks,
             comp_offsets,
@@ -422,15 +453,23 @@ fn extract_entry(
                 Some(entry.record.hash2_hex())
             },
             flags: entry.record.flags,
-            table: if entry.record.sec1 { Some("sec1".into()) } else { None },
+            table: if entry.record.sec1 {
+                Some("sec1".into())
+            } else {
+                None
+            },
         },
         archive_size,
         compressed: entry.compressed,
     };
 
-    EntryOutcome { manifest, counters, remote, warning }
+    EntryOutcome {
+        manifest,
+        counters,
+        remote,
+        warning,
+    }
 }
-
 
 impl PkgFile {
     pub fn new(path: &Path) -> Self {
@@ -438,8 +477,8 @@ impl PkgFile {
             path: path.to_path_buf(),
             file: None,
             file_size: 0,
-            hdr_field0: 0,
-            version: 0,
+            pkg_version: 0,
+            pkg_type: 0,
             index_offset: 0,
             index_size: 0,
             sec1_entries: Vec::new(),
@@ -451,6 +490,8 @@ impl PkgFile {
             block_uncomp_offsets: Vec::new(),
             direct_layout: false,
             layout: None,
+            index_format: IndexFormat::Inline,
+            block_size: crate::manifest::default_block_size(),
             files: Vec::new(),
             block_cache: BlockCache::new(DEFAULT_MAX_CACHE),
         }
@@ -476,9 +517,19 @@ impl PkgFile {
         self.blocks.len()
     }
 
-    /// Legacy layout: the `(uncompressed, compressed)` size of every block.
+    /// Block layout: the `(uncompressed, compressed)` size of every block.
     pub fn blocks(&self) -> &[(u32, u32)] {
         &self.blocks
+    }
+
+    /// How the block-table index is stored (inline or wrapped).
+    pub fn index_format(&self) -> IndexFormat {
+        self.index_format
+    }
+
+    /// Block size the archive was written with (0 when it has no block table).
+    pub fn block_size(&self) -> u32 {
+        self.block_size
     }
 
     pub fn read_header(&mut self, rep: &Reporter) -> Result<()> {
@@ -488,16 +539,22 @@ impl PkgFile {
         f.read_exact(&mut hdr)?;
 
         let mut rdr: &[u8] = &hdr;
-        self.hdr_field0 = rdr.read_u32::<LittleEndian>()?;
-        self.version = rdr.read_u32::<LittleEndian>()?;
+        self.pkg_version = rdr.read_u32::<LittleEndian>()?;
+        self.pkg_type = rdr.read_u32::<LittleEndian>()?;
         self.index_offset = rdr.read_u32::<LittleEndian>()?;
         self.index_size = rdr.read_u32::<LittleEndian>()?;
 
         rep.line("[Header]");
-        rep.line(format!("  field0:       {}", self.hdr_field0));
-        rep.line(format!("  version:      {}", self.version));
-        rep.line(format!("  index_offset: {} (0x{:X})", self.index_offset, self.index_offset));
-        rep.line(format!("  index_size:   {} (0x{:X})", self.index_size, self.index_size));
+        rep.line(format!("  pkg version:  {}", self.pkg_version));
+        rep.line(format!("  pkg type:     {}", self.pkg_type));
+        rep.line(format!(
+            "  index_offset: {} (0x{:X})",
+            self.index_offset, self.index_offset
+        ));
+        rep.line(format!(
+            "  index_size:   {} (0x{:X})",
+            self.index_size, self.index_size
+        ));
         rep.line(format!("  file_size:    {}", self.file_size));
 
         let end = self.index_offset as u64 + self.index_size as u64;
@@ -524,6 +581,14 @@ impl PkgFile {
         let mut raw = vec![0u8; idx_size as usize];
         f.read_exact(&mut raw)?;
 
+        if self.pkg_type & 0xFFFF_FFC0 == 0x40 {
+            if self.parse_wrapped_index(&raw)? {
+                self.layout = Some(Layout::Block);
+                return Ok(true);
+            }
+            bail!("Unrecognized wrapped pkg index layout");
+        }
+
         let idx = lz4_decompress_with_header(&raw)?;
         self.parse_index(&idx)
     }
@@ -535,16 +600,22 @@ impl PkgFile {
     }
 
     fn parse_index(&mut self, idx: &[u8]) -> Result<bool> {
-        if self.parse_legacy(idx).unwrap_or(false) {
-            self.layout = Some(Layout::Legacy);
+        if self.parse_block(idx).unwrap_or(false) {
+            self.layout = Some(Layout::Block);
+            self.index_format = IndexFormat::Inline;
+            self.block_size = crate::manifest::default_block_size();
             return Ok(true);
         }
         if self.parse_28b_layout(idx)? {
             self.layout = Some(Layout::Direct28);
+            self.index_format = IndexFormat::Inline;
+            self.block_size = 0;
             return Ok(true);
         }
         if self.parse_44_28_layout(idx)? {
             self.layout = Some(Layout::Dual44_28);
+            self.index_format = IndexFormat::Inline;
+            self.block_size = 0;
             return Ok(true);
         }
         bail!("Unrecognized pkg index layout")
@@ -664,9 +735,131 @@ impl PkgFile {
         Ok(true)
     }
 
-    /// Legacy layout, verified against `first_res.pkg` and `game_script.pkg`:
+    /// Older clients store the block table outside the LZ4 index:
+    /// `[16B reserved][BE u32 block_count][BE (uncomp,comp) × N]`
+    /// `[LE u32 inner_size][LZ4 inner]`.
+    ///
+    /// The inner index is `[u32 count]`, then per entry
+    /// `hash16|off|size|flags` (plus `hash2` when `flags & 0x20`), then
+    /// `[u32 name_count][len|name|pad4|val]`. `off` is relative to the data
+    /// start at file offset 16; `flags & 1` marks an entry stored as
+    /// `[4B size][LZ4]` inside the uncompressed stream.
+    fn parse_wrapped_index(&mut self, raw: &[u8]) -> Result<bool> {
+        if raw.len() < 20 {
+            return Ok(false);
+        }
+        let block_count = u32::from_be_bytes(raw[16..20].try_into()?) as usize;
+        if block_count > (1 << 24) {
+            return Ok(false);
+        }
+        let table_end = 20usize
+            .checked_add(
+                block_count
+                    .checked_mul(8)
+                    .context("wrapped block table size overflow")?,
+            )
+            .context("wrapped block table size overflow")?;
+        if table_end + 4 > raw.len() {
+            return Ok(false);
+        }
+
+        let mut blocks = Vec::with_capacity(block_count);
+        for i in 0..block_count {
+            let at = 20 + i * 8;
+            let uncomp = u32::from_be_bytes(raw[at..at + 4].try_into()?);
+            let comp = u32::from_be_bytes(raw[at + 4..at + 8].try_into()?);
+            blocks.push((uncomp, comp));
+        }
+
+        let inner_size = u32::from_le_bytes(raw[table_end..table_end + 4].try_into()?) as usize;
+        let inner = lz4_flex::decompress(&raw[table_end + 4..], inner_size)
+            .map_err(|e| anyhow::anyhow!("wrapped index LZ4 decompression failed: {e}"))?;
+
+        let mut off = 0usize;
+        let count = read_u32_le(&inner, &mut off)? as usize;
+        if count == 0 || count > (1 << 24) {
+            return Ok(false);
+        }
+        let mut records = Vec::with_capacity(count);
+        for _ in 0..count {
+            if off + 28 > inner.len() {
+                return Ok(false);
+            }
+            let mut record = EntryRecord::default();
+            record.hash.copy_from_slice(&inner[off..off + 16]);
+            let entry_off = u32::from_le_bytes(inner[off + 16..off + 20].try_into()?);
+            let size = u32::from_le_bytes(inner[off + 20..off + 24].try_into()?);
+            record.flags = u32::from_le_bytes(inner[off + 24..off + 28].try_into()?);
+            off += 28;
+            if record.flags & 0x20 != 0 {
+                if off + 16 > inner.len() {
+                    return Ok(false);
+                }
+                record.hash2.copy_from_slice(&inner[off..off + 16]);
+                off += 16;
+            }
+            records.push((entry_off, size, record));
+        }
+
+        let name_count = read_u32_le(&inner, &mut off)? as usize;
+        if name_count > (1 << 24) {
+            return Ok(false);
+        }
+        let mut names: Vec<Option<String>> = (0..count).map(|_| None).collect();
+        for _ in 0..name_count {
+            let name_len = read_u32_le(&inner, &mut off)? as usize;
+            if name_len == 0 || name_len > 4096 || off + name_len + 4 > inner.len() {
+                return Ok(false);
+            }
+            let name = String::from_utf8_lossy(&inner[off..off + name_len]).into_owned();
+            off += name_len;
+            off = (off + 3) & !3;
+            let val = read_u32_le(&inner, &mut off)? as usize;
+            if val < count {
+                names[val] = Some(name);
+            }
+        }
+        if off != inner.len() {
+            return Ok(false);
+        }
+
+        self.block_comp_offsets = vec![16];
+        self.block_uncomp_offsets = vec![16];
+        for &(u, c) in &blocks {
+            let last_comp = *self.block_comp_offsets.last().unwrap();
+            self.block_comp_offsets.push(last_comp + c as u64);
+            let last_uncomp = *self.block_uncomp_offsets.last().unwrap();
+            self.block_uncomp_offsets.push(last_uncomp + u as u64);
+        }
+        self.blocks = blocks;
+        self.direct_layout = false;
+        self.index_format = IndexFormat::Wrapped;
+        self.block_size = crate::pack::WRAPPED_BLOCK_SIZE as u32;
+        self.sec1_entries.clear();
+        self.sec1_records.clear();
+        self.sec2_entries.clear();
+        self.sec2_records.clear();
+
+        let mut files = Vec::with_capacity(count);
+        for (i, slot) in names.into_iter().enumerate() {
+            let Some(name) = slot else { continue };
+            let (entry_off, size, record) = records[i];
+            files.push(FileEntry {
+                name,
+                uncomp_offset: entry_off.saturating_add(16),
+                uncomp_size: size,
+                packed_size: 0,
+                compressed: record.flags & 1 == 1,
+                record,
+            });
+        }
+        self.files = files;
+        Ok(true)
+    }
+
+    /// Block layout, verified against `first_res.pkg` and `game_script.pkg`:
     /// `[sec1_count][44B entries][sec2_count][12B entries][sec3_count][names][sec4_count][8B blocks]`.
-    fn parse_legacy(&mut self, idx: &[u8]) -> Result<bool> {
+    fn parse_block(&mut self, idx: &[u8]) -> Result<bool> {
         let mut off: usize = 0;
 
         if off + 4 > idx.len() {
@@ -715,7 +908,10 @@ impl PkgFile {
             let size = read_u32_le(idx, &mut off)?;
             let extra = read_u32_le(idx, &mut off)?;
             self.sec2_entries.push((cumul, size));
-            self.sec2_records.push(EntryRecord { flags: extra, ..Default::default() });
+            self.sec2_records.push(EntryRecord {
+                flags: extra,
+                ..Default::default()
+            });
         }
 
         if off + 4 > idx.len() {
@@ -904,6 +1100,7 @@ impl PkgFile {
         read_entry_from(
             f,
             self.direct_layout,
+            self.index_format == IndexFormat::Wrapped,
             &self.files,
             &self.blocks,
             &self.block_comp_offsets,
@@ -969,6 +1166,7 @@ impl PkgFile {
             let comp_offsets = &self.block_comp_offsets;
             let uncomp_offsets = &self.block_uncomp_offsets;
             let direct = self.direct_layout;
+            let per_entry_lz4 = self.index_format == IndexFormat::Wrapped;
             let next_chunk = &next_chunk;
             let done = &done;
             let outcomes = &outcomes;
@@ -994,6 +1192,7 @@ impl PkgFile {
                                 let outcome = extract_entry(
                                     &mut file,
                                     direct,
+                                    per_entry_lz4,
                                     files,
                                     blocks,
                                     comp_offsets,
@@ -1024,7 +1223,10 @@ impl PkgFile {
             });
         }
 
-        let mut stats = ExtractStats { total, ..Default::default() };
+        let mut stats = ExtractStats {
+            total,
+            ..Default::default()
+        };
         let mut slots: Vec<Option<ManifestEntry>> = (0..total).map(|_| None).collect();
         let mut remote_jobs: Vec<crate::download::RemoteTarget> = Vec::new();
         let mut failed_seen = 0usize;
@@ -1063,7 +1265,9 @@ impl PkgFile {
         let mut manifest_entries: Vec<ManifestEntry> = slots
             .into_iter()
             .enumerate()
-            .map(|(i, slot)| slot.unwrap_or_else(|| panic!("entry {i} produced no manifest record")))
+            .map(|(i, slot)| {
+                slot.unwrap_or_else(|| panic!("entry {i} produced no manifest record"))
+            })
             .collect();
 
         if let Some(source) = &settings.remote {
@@ -1150,11 +1354,13 @@ impl PkgFile {
                     source: SourceInfo {
                         path: self.path.display().to_string(),
                         file_size: self.file_size,
-                        field0: self.hdr_field0,
-                        version: self.version,
+                        pkg_version: self.pkg_version,
+                        pkg_type: self.pkg_type,
                         index_offset: self.index_offset,
                         index_size: self.index_size,
                         layout,
+                        index_format: self.index_format,
+                        block_size: self.block_size,
                         entry_count: total,
                         block_count: self.blocks.len(),
                     },
@@ -1234,11 +1440,13 @@ impl PkgFile {
         json!({
             "path": self.path.display().to_string(),
             "file_size": self.file_size,
-            "field0": self.hdr_field0,
-            "version": self.version,
+            "pkg_version": self.pkg_version,
+            "pkg_type": self.pkg_type,
             "index_offset": self.index_offset,
             "index_size": self.index_size,
             "layout": self.layout.map(|l| l.as_str()),
+            "index_format": self.index_format.as_str(),
+            "block_size": self.block_size,
             "entries": self.files.len(),
             "blocks": self.blocks.len(),
             "zero_size_entries": self.files.iter().filter(|e| e.uncomp_size == 0).count(),
@@ -1455,11 +1663,12 @@ mod tests {
         assert!(p.files.is_empty());
         assert!(p.file.is_none());
         assert_eq!(p.block_cache.max_bytes, 512 * 1024 * 1024);
-        assert_eq!(p.hdr_field0, 0);
-        assert_eq!(p.version, 0);
+        assert_eq!(p.pkg_version, 0);
+        assert_eq!(p.pkg_type, 0);
         assert_eq!(p.index_offset, 0);
         assert_eq!(p.index_size, 0);
         assert!(p.layout().is_none());
+        assert_eq!(p.index_format(), IndexFormat::Inline);
     }
 
     #[test]
@@ -1467,6 +1676,8 @@ mod tests {
         assert!(is_image_name("a/b.PNG"));
         assert!(is_image_name("resources/minigame/sky/env_skylight.hdr"));
         assert!(!is_image_name("../script/x.lua"));
-        assert!(!is_image_name("resources/minigame/blocks/window_stone_base1.blockmesh"));
+        assert!(!is_image_name(
+            "resources/minigame/blocks/window_stone_base1.blockmesh"
+        ));
     }
 }

@@ -6,10 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mnpkgtools::manifest::{
-    ExtractOptions, IndexRaw, Layout, Manifest, ManifestEntry, SourceInfo, Stored, MANIFEST_FILE,
-    MANIFEST_FORMAT,
+    ExtractOptions, IndexFormat, IndexRaw, Layout, Manifest, ManifestEntry, SourceInfo, Stored,
+    MANIFEST_FILE, MANIFEST_FORMAT,
 };
-use mnpkgtools::pack::{pack, PackSettings, DEFAULT_BLOCK_SIZE, DEFAULT_FIELD0};
+use mnpkgtools::pack::{
+    pack, PackSettings, DEFAULT_BLOCK_SIZE, DEFAULT_PKG_VERSION, WRAPPED_BLOCK_SIZE,
+};
 use mnpkgtools::paths::PathAllocator;
 use mnpkgtools::pkg::{ExtractSettings, PkgFile};
 use mnpkgtools::report::Reporter;
@@ -37,18 +39,31 @@ impl Drop for TempDir {
 
 fn payloads() -> Vec<(String, Vec<u8>)> {
     vec![
-        ("../script/hello.lua".to_string(), b"-- lua\nprint('hi')\n".to_vec()),
+        (
+            "../script/hello.lua".to_string(),
+            b"-- lua\nprint('hi')\n".to_vec(),
+        ),
         ("resources/deep/nested/empty.bin".to_string(), Vec::new()),
-        ("assets/data.json".to_string(), (0..5000u32).map(|i| (i % 251) as u8).collect()),
+        (
+            "assets/data.json".to_string(),
+            (0..5000u32).map(|i| (i % 251) as u8).collect(),
+        ),
         (
             "assets/incompressible.bin".to_string(),
-            (0..4096u32).map(|i| i.wrapping_mul(2654435761) as u8).collect(),
+            (0..4096u32)
+                .map(|i| i.wrapping_mul(2654435761) as u8)
+                .collect(),
         ),
         ("ui/panel.fui".to_string(), vec![b'A'; 300]),
     ]
 }
 
-fn write_extraction(dir: &Path, entries: &[(String, Vec<u8>)], layout: Layout, sec1: &[usize]) -> Manifest {
+fn write_extraction(
+    dir: &Path,
+    entries: &[(String, Vec<u8>)],
+    layout: Layout,
+    sec1: &[usize],
+) -> Manifest {
     let mut alloc = PathAllocator::new();
     let mut manifest_entries = Vec::new();
     for (i, (name, data)) in entries.iter().enumerate() {
@@ -63,14 +78,22 @@ fn write_extraction(dir: &Path, entries: &[(String, Vec<u8>)], layout: Layout, s
             name: name.clone(),
             size: data.len() as u64,
             path: safe.rel.clone(),
-            stored: if data.is_empty() { Stored::Empty } else { Stored::Raw },
+            stored: if data.is_empty() {
+                Stored::Empty
+            } else {
+                Stored::Raw
+            },
             rewritten: safe.rewritten(),
             notes: safe.reasons.clone(),
             idx: IndexRaw {
                 hash: format!("{:032x}", i + 1),
                 hash2: None,
                 flags: 0,
-                table: if sec1.contains(&i) { Some("sec1".into()) } else { None },
+                table: if sec1.contains(&i) {
+                    Some("sec1".into())
+                } else {
+                    None
+                },
             },
             archive_size: data.len() as u64,
             compressed: false,
@@ -83,11 +106,13 @@ fn write_extraction(dir: &Path, entries: &[(String, Vec<u8>)], layout: Layout, s
         source: SourceInfo {
             path: "synthetic.pkg".into(),
             file_size: 0,
-            field0: 4242,
-            version: 9,
+            pkg_version: 4242,
+            pkg_type: 9,
             index_offset: 0,
             index_size: 0,
             layout,
+            index_format: IndexFormat::Inline,
+            block_size: DEFAULT_BLOCK_SIZE as u32,
             entry_count: entries.len(),
             block_count: 0,
         },
@@ -111,7 +136,10 @@ fn roundtrip(tag: &str, layout: Layout, sec1: &[usize]) {
     write_extraction(&input, &payloads, layout, sec1);
 
     let out = tmp.path().join("out.pkg");
-    let settings = PackSettings { verify: true, ..Default::default() };
+    let settings = PackSettings {
+        verify: true,
+        ..Default::default()
+    };
     let rep = Reporter::new(true);
     let stats = pack(&input, &out, &settings, &rep).unwrap();
     assert_eq!(stats.entries, payloads.len());
@@ -126,21 +154,29 @@ fn roundtrip(tag: &str, layout: Layout, sec1: &[usize]) {
     assert_eq!(pkg.files.len(), payloads.len());
     for (i, (name, data)) in payloads.iter().enumerate() {
         assert_eq!(&pkg.files[i].name, name, "name mismatch at entry {i}");
-        if layout == Layout::Legacy {
-            assert_eq!(pkg.files[i].uncomp_size as usize, data.len(), "size mismatch at entry {i}");
+        if layout == Layout::Block {
+            assert_eq!(
+                pkg.files[i].uncomp_size as usize,
+                data.len(),
+                "size mismatch at entry {i}"
+            );
         }
-        assert_eq!(&pkg.extract_file(i).unwrap(), data, "payload mismatch at entry {i} ({name})");
+        assert_eq!(
+            &pkg.extract_file(i).unwrap(),
+            data,
+            "payload mismatch at entry {i} ({name})"
+        );
     }
 }
 
 #[test]
-fn legacy_roundtrip() {
-    roundtrip("legacy", Layout::Legacy, &[]);
+fn block_roundtrip() {
+    roundtrip("block", Layout::Block, &[]);
 }
 
 #[test]
-fn legacy_roundtrip_with_sec1_entries() {
-    roundtrip("legacy-sec1", Layout::Legacy, &[1, 3]);
+fn block_roundtrip_with_sec1_entries() {
+    roundtrip("block-sec1", Layout::Block, &[1, 3]);
 }
 
 #[test]
@@ -159,10 +195,16 @@ fn dual44_28_boundary_stays_detectable_when_the_first_tail_entry_compresses() {
     let input = tmp.path().join("in");
     fs::create_dir_all(&input).unwrap();
     let payloads = vec![
-        ("prelude/material.xml".to_string(), b"<material name=\"x\"/>\n".to_vec()),
+        (
+            "prelude/material.xml".to_string(),
+            b"<material name=\"x\"/>\n".to_vec(),
+        ),
         ("tail/first.bin".to_string(), vec![b'B'; 4096]),
         ("tail/second.bin".to_string(), vec![b'C'; 4096]),
-        ("tail/third.bin".to_string(), (0..2048u32).map(|i| (i % 239) as u8).collect()),
+        (
+            "tail/third.bin".to_string(),
+            (0..2048u32).map(|i| (i % 239) as u8).collect(),
+        ),
     ];
     write_extraction(&input, &payloads, Layout::Dual44_28, &[0]);
 
@@ -178,7 +220,11 @@ fn dual44_28_boundary_stays_detectable_when_the_first_tail_entry_compresses() {
     assert_eq!(pkg.layout(), Some(Layout::Dual44_28));
     for (i, (name, data)) in payloads.iter().enumerate() {
         assert_eq!(&pkg.files[i].name, name);
-        assert_eq!(&pkg.extract_file(i).unwrap(), data, "payload mismatch at entry {i} ({name})");
+        assert_eq!(
+            &pkg.extract_file(i).unwrap(),
+            data,
+            "payload mismatch at entry {i} ({name})"
+        );
     }
 }
 
@@ -194,7 +240,7 @@ fn hostile_names_never_escape_the_output_directory() {
         ("..\\..\\backslash.txt".to_string(), b"backslash".to_vec()),
         ("ok/inside.txt".to_string(), b"fine".to_vec()),
     ];
-    write_extraction(&input, &payloads, Layout::Legacy, &[]);
+    write_extraction(&input, &payloads, Layout::Block, &[]);
 
     let rep = Reporter::new(true);
     let packed = tmp.path().join("hostile.pkg");
@@ -263,7 +309,7 @@ fn extraction_refuses_to_follow_symlinks() {
         ("evil/pwned.txt".to_string(), b"boom".to_vec()),
         ("ok.txt".to_string(), b"fine".to_vec()),
     ];
-    write_extraction(&input, &payloads, Layout::Legacy, &[]);
+    write_extraction(&input, &payloads, Layout::Block, &[]);
 
     let rep = Reporter::new(true);
     let packed = tmp.path().join("sym.pkg");
@@ -290,7 +336,10 @@ fn extraction_refuses_to_follow_symlinks() {
     };
     let stats = reader.extract_all(&out, &settings, &rep).unwrap();
     assert_eq!(stats.failed, 1, "the symlinked entry must be refused");
-    assert!(!outside.join("pwned.txt").exists(), "symlink escape happened");
+    assert!(
+        !outside.join("pwned.txt").exists(),
+        "symlink escape happened"
+    );
     assert!(out.join("ok.txt").is_file());
 }
 
@@ -308,11 +357,13 @@ fn manifest_name_is_reserved_against_entry_collisions() {
         source: SourceInfo {
             path: "synthetic.pkg".into(),
             file_size: 0,
-            field0: 1,
-            version: 1,
+            pkg_version: 1,
+            pkg_type: 1,
             index_offset: 0,
             index_size: 0,
-            layout: Layout::Legacy,
+            layout: Layout::Block,
+            index_format: IndexFormat::Inline,
+            block_size: DEFAULT_BLOCK_SIZE as u32,
             entry_count: 1,
             block_count: 0,
         },
@@ -360,7 +411,10 @@ fn manifest_name_is_reserved_against_entry_collisions() {
     let on_disk = Manifest::load(&out).unwrap();
     assert_eq!(on_disk.entries[0].name, MANIFEST_FILE);
     assert_ne!(on_disk.entries[0].path, MANIFEST_FILE);
-    assert_eq!(fs::read(out.join(&on_disk.entries[0].path)).unwrap(), payload);
+    assert_eq!(
+        fs::read(out.join(&on_disk.entries[0].path)).unwrap(),
+        payload
+    );
 }
 
 #[test]
@@ -374,7 +428,7 @@ fn reserved_device_names_survive_extract_and_repack() {
         ("dir/LPT1.log".to_string(), b"LPT payload".to_vec()),
         ("ok.txt".to_string(), b"fine".to_vec()),
     ];
-    write_extraction(&input, &payloads, Layout::Legacy, &[]);
+    write_extraction(&input, &payloads, Layout::Block, &[]);
 
     let rep = Reporter::new(true);
     let packed = tmp.path().join("reserved.pkg");
@@ -401,8 +455,16 @@ fn reserved_device_names_survive_extract_and_repack() {
     assert_eq!(manifest.entries[1].path, "dir/AUX_.dat");
 
     let again = tmp.path().join("again.pkg");
-    pack(&out, &again, &PackSettings { verify: true, ..Default::default() }, &rep)
-        .expect("a reserved-name extraction must be repackable");
+    pack(
+        &out,
+        &again,
+        &PackSettings {
+            verify: true,
+            ..Default::default()
+        },
+        &rep,
+    )
+    .expect("a reserved-name extraction must be repackable");
 
     let mut re = PkgFile::new(&again);
     re.open().unwrap();
@@ -410,7 +472,11 @@ fn reserved_device_names_survive_extract_and_repack() {
     re.read_and_parse_index().unwrap();
     for (i, (name, data)) in payloads.iter().enumerate() {
         assert_eq!(&re.files[i].name, name, "name mismatch at entry {i}");
-        assert_eq!(&re.extract_file(i).unwrap(), data, "payload mismatch at entry {i}");
+        assert_eq!(
+            &re.extract_file(i).unwrap(),
+            data,
+            "payload mismatch at entry {i}"
+        );
     }
 }
 
@@ -425,23 +491,27 @@ fn pack_create_builds_a_new_archive_from_a_plain_directory() {
 
     let rep = Reporter::new(true);
     let out = tmp.path().join("new.pkg");
-    let settings = PackSettings { create: true, verify: true, ..Default::default() };
+    let settings = PackSettings {
+        create: true,
+        verify: true,
+        ..Default::default()
+    };
     let stats = pack(&src, &out, &settings, &rep).unwrap();
     assert_eq!(stats.entries, 3);
-    assert_eq!(stats.layout, "legacy");
+    assert_eq!(stats.layout, "block");
     assert!(stats.verified);
 
     let manifest = Manifest::load(&src).unwrap();
     assert_eq!(manifest.entries.len(), 3);
     assert_eq!(manifest.entries[0].name, "config.json");
     assert_eq!(manifest.entries[1].stored, Stored::Empty);
-    assert_eq!(manifest.source.field0, DEFAULT_FIELD0);
+    assert_eq!(manifest.source.pkg_version, DEFAULT_PKG_VERSION);
 
     let mut pkg = PkgFile::new(&out);
     pkg.open().unwrap();
     pkg.read_header(&rep).unwrap();
     pkg.read_and_parse_index().unwrap();
-    assert_eq!(pkg.layout(), Some(Layout::Legacy));
+    assert_eq!(pkg.layout(), Some(Layout::Block));
     assert_eq!(&pkg.files[0].name, "config.json");
     assert_eq!(&pkg.files[2].name, "ui/mobile/mymod.lua");
     assert_eq!(pkg.extract_file(1).unwrap(), Vec::<u8>::new());
@@ -461,8 +531,8 @@ fn pack_create_honours_requested_layout_and_header() {
         create: true,
         verify: true,
         layout: Some(Layout::Direct28),
-        field0: Some(1),
-        version: Some(1),
+        pkg_version: Some(1),
+        pkg_type: Some(1),
         ..Default::default()
     };
     let stats = pack(&src, &out, &settings, &rep).unwrap();
@@ -473,8 +543,8 @@ fn pack_create_honours_requested_layout_and_header() {
     pkg.read_header(&rep).unwrap();
     pkg.read_and_parse_index().unwrap();
     assert_eq!(pkg.layout(), Some(Layout::Direct28));
-    assert_eq!(pkg.version, 1);
-    assert_eq!(pkg.hdr_field0, 1);
+    assert_eq!(pkg.pkg_type, 1);
+    assert_eq!(pkg.pkg_version, 1);
     assert_eq!(pkg.extract_file(0).unwrap(), vec![b'A'; 512]);
 }
 
@@ -489,7 +559,10 @@ fn pack_create_refuses_names_that_would_be_rewritten() {
     let err = pack(
         &src,
         &tmp.path().join("x.pkg"),
-        &PackSettings { create: true, ..Default::default() },
+        &PackSettings {
+            create: true,
+            ..Default::default()
+        },
         &rep,
     )
     .unwrap_err();
@@ -504,25 +577,46 @@ fn pack_without_manifest_and_without_create_says_what_to_do() {
     fs::write(src.join("a.txt"), b"a").unwrap();
 
     let rep = Reporter::new(true);
-    let err = pack(&src, &tmp.path().join("x.pkg"), &PackSettings::default(), &rep).unwrap_err();
+    let err = pack(
+        &src,
+        &tmp.path().join("x.pkg"),
+        &PackSettings::default(),
+        &rep,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("--create"), "{err}");
 }
 
 #[test]
-fn legacy_blocks_never_exceed_the_block_size() {
+fn block_blocks_never_exceed_the_block_size() {
     let tmp = TempDir::new("block-size");
     let input = tmp.path().join("in");
     fs::create_dir_all(&input).unwrap();
     let payloads = vec![
-        ("big.bin".to_string(), (0..700_000u32).map(|i| (i % 251) as u8).collect()),
+        (
+            "big.bin".to_string(),
+            (0..700_000u32).map(|i| (i % 251) as u8).collect(),
+        ),
         ("small.bin".to_string(), vec![b'Z'; 1000]),
-        ("tail.bin".to_string(), (0..1234u32).map(|i| (i % 7) as u8).collect()),
+        (
+            "tail.bin".to_string(),
+            (0..1234u32).map(|i| (i % 7) as u8).collect(),
+        ),
     ];
-    write_extraction(&input, &payloads, Layout::Legacy, &[]);
+    write_extraction(&input, &payloads, Layout::Block, &[]);
 
     let rep = Reporter::new(true);
     let out = tmp.path().join("out.pkg");
-    pack(&input, &out, &PackSettings { verify: true, ..Default::default() }, &rep).unwrap();
+    pack(
+        &input,
+        &out,
+        &PackSettings {
+            verify: true,
+            ..Default::default()
+        },
+        &rep,
+    )
+    .unwrap();
 
     let mut pkg = PkgFile::new(&out);
     pkg.open().unwrap();
@@ -530,17 +624,27 @@ fn legacy_blocks_never_exceed_the_block_size() {
     pkg.read_and_parse_index().unwrap();
     let blocks = pkg.blocks().to_vec();
     assert!(blocks.len() >= 3, "expected several blocks, got {blocks:?}");
-    let oversized: Vec<_> = blocks.iter().filter(|(u, _)| *u > DEFAULT_BLOCK_SIZE as u32).collect();
-    assert!(oversized.is_empty(), "blocks exceed the block size: {oversized:?}");
+    let oversized: Vec<_> = blocks
+        .iter()
+        .filter(|(u, _)| *u > DEFAULT_BLOCK_SIZE as u32)
+        .collect();
+    assert!(
+        oversized.is_empty(),
+        "blocks exceed the block size: {oversized:?}"
+    );
     assert_eq!(blocks[0].0, DEFAULT_BLOCK_SIZE as u32);
     for (i, (name, data)) in payloads.iter().enumerate() {
         assert_eq!(&pkg.files[i].name, name);
-        assert_eq!(&pkg.extract_file(i).unwrap(), data, "payload mismatch at entry {i}");
+        assert_eq!(
+            &pkg.extract_file(i).unwrap(),
+            data,
+            "payload mismatch at entry {i}"
+        );
     }
 }
 
 #[test]
-fn legacy_block_index_field_follows_the_new_data_layout() {
+fn block_block_index_field_follows_the_new_data_layout() {
     let tmp = TempDir::new("block-index");
     let input = tmp.path().join("in");
     fs::create_dir_all(&input).unwrap();
@@ -550,11 +654,20 @@ fn legacy_block_index_field_follows_the_new_data_layout() {
         ("c.bin".to_string(), vec![b'C'; 300_000]),
         ("d.bin".to_string(), vec![b'D'; 50]),
     ];
-    write_extraction(&input, &payloads, Layout::Legacy, &[]);
+    write_extraction(&input, &payloads, Layout::Block, &[]);
 
     let rep = Reporter::new(true);
     let out = tmp.path().join("out.pkg");
-    pack(&input, &out, &PackSettings { verify: true, ..Default::default() }, &rep).unwrap();
+    pack(
+        &input,
+        &out,
+        &PackSettings {
+            verify: true,
+            ..Default::default()
+        },
+        &rep,
+    )
+    .unwrap();
 
     let mut pkg = PkgFile::new(&out);
     pkg.open().unwrap();
@@ -580,17 +693,115 @@ fn legacy_block_index_field_follows_the_new_data_layout() {
 }
 
 #[test]
+fn wrapped_block_roundtrip_reads_and_repacks_old_clients() {
+    let tmp = TempDir::new("wrapped");
+    let input = tmp.path().join("in");
+    fs::create_dir_all(&input).unwrap();
+    let payloads = payloads();
+    let mut manifest = write_extraction(&input, &payloads, Layout::Block, &[]);
+    manifest.source.index_format = IndexFormat::Wrapped;
+    manifest.source.block_size = WRAPPED_BLOCK_SIZE as u32;
+    manifest.source.pkg_type = 73;
+    manifest.source.pkg_version = 72_679;
+    manifest.entries[0].compressed = true;
+    manifest.entries[0].idx.flags |= 1;
+    manifest.write_to(&input).unwrap();
+
+    let rep = Reporter::new(true);
+    let out = tmp.path().join("old.pkg");
+    let stats = pack(
+        &input,
+        &out,
+        &PackSettings {
+            verify: true,
+            ..Default::default()
+        },
+        &rep,
+    )
+    .unwrap();
+    assert_eq!(stats.layout, "block");
+    assert_eq!(stats.index_format, "wrapped");
+
+    let mut pkg = PkgFile::new(&out);
+    pkg.open().unwrap();
+    pkg.read_header(&rep).unwrap();
+    pkg.read_and_parse_index().unwrap();
+    assert_eq!(pkg.layout(), Some(Layout::Block));
+    assert_eq!(pkg.index_format(), IndexFormat::Wrapped);
+    assert_eq!(pkg.pkg_type, 73);
+    assert_eq!(pkg.pkg_version, 72_679);
+    assert_eq!(pkg.block_size(), WRAPPED_BLOCK_SIZE as u32);
+    for (i, (name, data)) in payloads.iter().enumerate() {
+        assert_eq!(&pkg.files[i].name, name);
+        assert_eq!(
+            &pkg.extract_file(i).unwrap(),
+            data,
+            "payload mismatch at entry {i}"
+        );
+    }
+
+    let extracted = tmp.path().join("out");
+    let extract = ExtractSettings {
+        raw: true,
+        decode_textures: false,
+        images_only: false,
+        manifest: true,
+        keep_zero_alpha: false,
+        jobs: 1,
+        remote: None,
+    };
+    pkg.extract_all(&extracted, &extract, &rep).unwrap();
+    let on_disk = Manifest::load(&extracted).unwrap();
+    assert_eq!(on_disk.source.index_format, IndexFormat::Wrapped);
+    assert_eq!(on_disk.source.block_size, WRAPPED_BLOCK_SIZE as u32);
+
+    let again = tmp.path().join("again.pkg");
+    pack(
+        &extracted,
+        &again,
+        &PackSettings {
+            verify: true,
+            ..Default::default()
+        },
+        &rep,
+    )
+    .expect("an old-client extraction must be repackable");
+    let mut re = PkgFile::new(&again);
+    re.open().unwrap();
+    re.read_header(&rep).unwrap();
+    re.read_and_parse_index().unwrap();
+    assert_eq!(re.index_format(), IndexFormat::Wrapped);
+    for (i, (name, data)) in payloads.iter().enumerate() {
+        assert_eq!(&re.files[i].name, name);
+        assert_eq!(
+            &re.extract_file(i).unwrap(),
+            data,
+            "repack mismatch at entry {i}"
+        );
+    }
+}
+
+#[test]
 fn pack_refuses_a_lossy_extraction() {
     let tmp = TempDir::new("lossy");
     let input = tmp.path().join("in");
     fs::create_dir_all(&input).unwrap();
     let payloads = payloads();
-    let mut manifest = write_extraction(&input, &payloads, Layout::Legacy, &[]);
+    let mut manifest = write_extraction(&input, &payloads, Layout::Block, &[]);
     manifest.extract.raw = false;
     manifest.entries[2].stored = Stored::Stripped;
     manifest.write_to(&input).unwrap();
 
     let rep = Reporter::new(true);
-    let err = pack(&input, &tmp.path().join("x.pkg"), &PackSettings::default(), &rep).unwrap_err();
-    assert!(err.to_string().contains("not a repackable extraction"), "{err}");
+    let err = pack(
+        &input,
+        &tmp.path().join("x.pkg"),
+        &PackSettings::default(),
+        &rep,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("not a repackable extraction"),
+        "{err}"
+    );
 }

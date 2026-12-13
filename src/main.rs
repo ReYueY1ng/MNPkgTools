@@ -9,7 +9,7 @@ use serde_json::json;
 
 use mnpkgtools::container::{decode_texture_with, strip_container, DecodeOptions};
 use mnpkgtools::download::{self, DownloadLayout, DownloadSettings, PayloadOptions, RemoteSource};
-use mnpkgtools::manifest::Layout;
+use mnpkgtools::manifest::{IndexFormat, Layout};
 use mnpkgtools::pack::{pack, PackSettings};
 use mnpkgtools::pkg::{ExtractSettings, PkgFile};
 use mnpkgtools::report::Reporter;
@@ -106,19 +106,22 @@ enum Command {
         /// Create a brand-new archive: synthesise the manifest from the directory if none exists
         #[arg(long)]
         create: bool,
-        /// Index layout to write: legacy | direct28 | dual44_28
+        /// Index layout to write: block | direct28 | dual44_28
         #[arg(long)]
         layout: Option<String>,
+        /// Index encoding to write: inline (current) | wrapped (older clients)
+        #[arg(long)]
+        index_format: Option<String>,
         /// Header u32[0]: the package version the engine logs (`first package version %d`);
         /// mirror the archive you are replacing. Defaults to the source manifest's value.
-        #[arg(long, visible_alias = "pkg-version")]
-        field0: Option<String>,
-        /// Header u32[1] (9 on current builds; the game's own value is copied by default)
+        #[arg(long = "pkg-version", visible_alias = "field0")]
+        pkg_version: Option<String>,
+        /// Header u32[1]: the package type (9/12 on current builds, 73/76 on older ones)
+        #[arg(long = "pkg-type", visible_alias = "version")]
+        pkg_type: Option<u32>,
+        /// Block-layout block size in bytes (262144 current, 131072 older wrapped)
         #[arg(long)]
-        version: Option<u32>,
-        /// Legacy layout block size in bytes; every shipping archive uses 262144
-        #[arg(long, default_value_t = mnpkgtools::pack::DEFAULT_BLOCK_SIZE)]
-        block_size: usize,
+        block_size: Option<usize>,
         /// Store every payload uncompressed
         #[arg(long)]
         no_compress: bool,
@@ -215,7 +218,7 @@ enum Command {
         /// Pre-decompressed index file (for .pkg input)
         #[arg(long)]
         index: Option<String>,
-    }
+    },
 }
 
 fn main() {
@@ -230,9 +233,11 @@ fn main() {
 fn run(cli: Cli, rep: &Reporter) -> Result<()> {
     match cli.cmd {
         Command::Info { ref pkg, ref index } => cmd_info(pkg, index.as_deref(), rep),
-        Command::List { ref pkg, ref pattern, ref index } => {
-            cmd_list(pkg, pattern.as_deref(), index.as_deref(), rep)
-        }
+        Command::List {
+            ref pkg,
+            ref pattern,
+            ref index,
+        } => cmd_list(pkg, pattern.as_deref(), index.as_deref(), rep),
         Command::Extract {
             ref pkg,
             ref output,
@@ -269,9 +274,10 @@ fn run(cli: Cli, rep: &Reporter) -> Result<()> {
             ref manifest,
             create,
             ref layout,
-            ref field0,
-            version,
-            block_size,
+            ref index_format,
+            ref pkg_version,
+            pkg_type,
+            ref block_size,
             no_compress,
             verify,
             jobs,
@@ -281,9 +287,10 @@ fn run(cli: Cli, rep: &Reporter) -> Result<()> {
             manifest.as_deref(),
             create,
             layout.as_deref(),
-            field0.as_deref(),
-            version,
-            block_size,
+            index_format.as_deref(),
+            pkg_version.as_deref(),
+            pkg_type,
+            *block_size,
             no_compress,
             verify,
             jobs,
@@ -307,7 +314,10 @@ fn run(cli: Cli, rep: &Reporter) -> Result<()> {
             keep_zero_alpha,
             rep,
         ),
-        Command::DumpIndex { ref pkg, ref output } => cmd_dump_index(pkg, output, rep),
+        Command::DumpIndex {
+            ref pkg,
+            ref output,
+        } => cmd_dump_index(pkg, output, rep),
         Command::Download {
             ref input,
             ref output,
@@ -347,7 +357,7 @@ fn run(cli: Cli, rep: &Reporter) -> Result<()> {
             keep_zero_alpha,
             index.as_deref(),
             rep,
-        )
+        ),
     }
 }
 
@@ -359,7 +369,8 @@ fn open_pkg(pkg_path: &str, index: Option<&str>, rep: &Reporter) -> Result<PkgFi
         pkg.load_index_from_file(Path::new(idx_path))
             .context("Failed to load index file")?;
     } else {
-        pkg.read_and_parse_index().context("Failed to parse index")?;
+        pkg.read_and_parse_index()
+            .context("Failed to parse index")?;
     }
     let layout = pkg.layout().map(|l| l.as_str()).unwrap_or("?");
     rep.line(format!("[*] layout: {layout}"));
@@ -377,7 +388,12 @@ fn cmd_info(pkg_path: &str, index: Option<&str>, rep: &Reporter) -> Result<()> {
     Ok(())
 }
 
-fn cmd_list(pkg_path: &str, pattern: Option<&str>, index: Option<&str>, rep: &Reporter) -> Result<()> {
+fn cmd_list(
+    pkg_path: &str,
+    pattern: Option<&str>,
+    index: Option<&str>,
+    rep: &Reporter,
+) -> Result<()> {
     let pkg = open_pkg(pkg_path, index, rep)?;
     pkg.list_files(pattern, rep);
     Ok(())
@@ -403,7 +419,9 @@ fn cmd_extract(
     let mut pkg = open_pkg(pkg_path, index, rep)?;
     let remote = if download_remote {
         Some(RemoteSource {
-            base_url: download_base_url.unwrap_or(download::DEFAULT_BASE_URL).to_string(),
+            base_url: download_base_url
+                .unwrap_or(download::DEFAULT_BASE_URL)
+                .to_string(),
             from_cache: download_from_cache.map(PathBuf::from),
             jobs: download_jobs,
             ..Default::default()
@@ -452,9 +470,10 @@ fn cmd_pack(
     manifest: Option<&str>,
     create: bool,
     layout: Option<&str>,
-    field0: Option<&str>,
-    version: Option<u32>,
-    block_size: usize,
+    index_format: Option<&str>,
+    pkg_version: Option<&str>,
+    pkg_type: Option<u32>,
+    block_size: Option<usize>,
     no_compress: bool,
     verify: bool,
     jobs: usize,
@@ -463,19 +482,27 @@ fn cmd_pack(
     let layout = match layout {
         Some(text) => Some(
             Layout::parse(text)
-                .with_context(|| format!("unknown layout {text:?} (legacy|direct28|dual44_28)"))?,
+                .with_context(|| format!("unknown layout {text:?} (block|direct28|dual44_28)"))?,
         ),
         None => None,
     };
-    let field0 = match field0 {
-        Some(text) => Some(parse_u32(text).with_context(|| format!("bad --field0 {text:?}"))?),
+    let index_format = match index_format {
+        Some(text) => Some(
+            IndexFormat::parse(text)
+                .with_context(|| format!("unknown index format {text:?} (inline|wrapped)"))?,
+        ),
+        None => None,
+    };
+    let pkg_version = match pkg_version {
+        Some(text) => Some(parse_u32(text).with_context(|| format!("bad --pkg-version {text:?}"))?),
         None => None,
     };
     let settings = PackSettings {
         manifest: manifest.map(Into::into),
         layout,
-        field0,
-        version,
+        index_format,
+        pkg_version,
+        pkg_type,
         block_size,
         compress: !no_compress,
         verify,
@@ -593,10 +620,17 @@ fn cmd_extract_one(
         }
     };
 
-    let mut f = fs::File::create(out_path).with_context(|| format!("Failed to create {out_path}"))?;
-    f.write_all(&data).with_context(|| format!("Failed to write {out_path}"))?;
+    let mut f =
+        fs::File::create(out_path).with_context(|| format!("Failed to create {out_path}"))?;
+    f.write_all(&data)
+        .with_context(|| format!("Failed to write {out_path}"))?;
 
-    rep.line(format!("[+] {} -> {} ({} bytes)", name, out_path, data.len()));
+    rep.line(format!(
+        "[+] {} -> {} ({} bytes)",
+        name,
+        out_path,
+        data.len()
+    ));
     rep.result(json!({
         "command": "extract-one",
         "index": file_idx,
@@ -613,7 +647,8 @@ fn cmd_dump_index(pkg_path: &str, output: &str, rep: &Reporter) -> Result<()> {
     pkg.open().context("Failed to open pkg")?;
     pkg.read_header(&rep.silenced())
         .context("Failed to read header")?;
-    pkg.read_and_parse_index().context("Failed to parse index")?;
+    pkg.read_and_parse_index()
+        .context("Failed to parse index")?;
     let bytes = pkg
         .dump_index(Path::new(output))
         .context("Failed to dump index")?;
@@ -680,7 +715,10 @@ fn cmd_download(
     } else {
         PayloadOptions::stripped()
     };
-    let payload = PayloadOptions { keep_zero_alpha, ..payload };
+    let payload = PayloadOptions {
+        keep_zero_alpha,
+        ..payload
+    };
     let settings = DownloadSettings {
         source: RemoteSource {
             base_url,

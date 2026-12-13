@@ -9,11 +9,11 @@
 //! including names that escape the extraction root such as `../script/...`.
 //!
 //! Known limits, by design:
-//!   * legacy payload offsets are u32 (the format's own limit) — >4 GiB of
+//!   * block-layout payload offsets are u32 (the format's own limit) — >4 GiB of
 //!     uncompressed payload is rejected;
 //!   * block boundaries are chosen by this writer (default 256 KiB, matching
-//!     the shipping archives), so a repack is byte-compatible but not
-//!     byte-identical to the original file;
+//!     current archives; older wrapped-index archives use 128 KiB), so a repack
+//!     is byte-compatible but not byte-identical to the original file;
 //!   * `flags` bit 0 is rewritten to say whether the payload really is
 //!     `[4B size][LZ4]`; every other flag bit is preserved from the manifest.
 
@@ -24,16 +24,21 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 
-use crate::manifest::{ExtractOptions, IndexRaw, Layout, Manifest, ManifestEntry, SourceInfo, Stored, MANIFEST_FORMAT};
+use crate::manifest::{
+    ExtractOptions, IndexFormat, IndexRaw, Layout, Manifest, ManifestEntry, SourceInfo, Stored,
+    MANIFEST_FORMAT,
+};
 use crate::paths::sanitize;
 use crate::report::Reporter;
 
-/// Uncompressed block size used when writing the legacy (block table) layout.
+/// Uncompressed block size used by current block-table archives.
 pub const DEFAULT_BLOCK_SIZE: usize = 262_144;
-/// Header `field0` used when creating a brand-new archive (`game_script.pkg`'s value).
-pub const DEFAULT_FIELD0: u32 = 160_086;
-/// Header `version` used when creating a brand-new archive.
-pub const DEFAULT_VERSION: u32 = 9;
+/// Uncompressed block size used by older wrapped-index block archives.
+pub const WRAPPED_BLOCK_SIZE: usize = 131_072;
+/// Header `pkg_version` used when creating a brand-new archive (`game_script.pkg`'s value).
+pub const DEFAULT_PKG_VERSION: u32 = 160_086;
+/// Header `pkg_type` used when creating a brand-new archive.
+pub const DEFAULT_PKG_TYPE: u32 = 9;
 /// `read_entry` refuses LZ4-wrapped payloads whose declared size exceeds this.
 const MAX_LZ4_PAYLOAD: usize = 64 * 1024 * 1024;
 /// Wrapping tiny payloads in a 4-byte header is never worth it.
@@ -43,9 +48,10 @@ const MIN_COMPRESS_LEN: usize = 64;
 pub struct PackSettings {
     pub manifest: Option<PathBuf>,
     pub layout: Option<Layout>,
-    pub field0: Option<u32>,
-    pub version: Option<u32>,
-    pub block_size: usize,
+    pub index_format: Option<IndexFormat>,
+    pub pkg_version: Option<u32>,
+    pub pkg_type: Option<u32>,
+    pub block_size: Option<usize>,
     pub compress: bool,
     pub verify: bool,
     /// Payloads compressed concurrently; 1 keeps a single thread.
@@ -60,9 +66,10 @@ impl Default for PackSettings {
         Self {
             manifest: None,
             layout: None,
-            field0: None,
-            version: None,
-            block_size: DEFAULT_BLOCK_SIZE,
+            index_format: None,
+            pkg_version: None,
+            pkg_type: None,
+            block_size: None,
             compress: true,
             verify: false,
             jobs: 1,
@@ -75,6 +82,7 @@ impl Default for PackSettings {
 pub struct PackStats {
     pub entries: usize,
     pub layout: String,
+    pub index_format: String,
     pub data_bytes: u64,
     pub index_bytes: u64,
     pub file_bytes: u64,
@@ -89,6 +97,7 @@ impl PackStats {
         json!({
             "entries": self.entries,
             "layout": self.layout,
+            "index_format": self.index_format,
             "data_bytes": self.data_bytes,
             "index_bytes": self.index_bytes,
             "file_bytes": self.file_bytes,
@@ -133,7 +142,11 @@ pub fn compress_index(idx: &[u8]) -> Vec<u8> {
 
 fn entry_source(input_dir: &Path, e: &ManifestEntry) -> Result<PathBuf> {
     if e.path.is_empty() {
-        bail!("entry {} ({}) has no path recorded in the manifest", e.index, e.name);
+        bail!(
+            "entry {} ({}) has no path recorded in the manifest",
+            e.index,
+            e.name
+        );
     }
     let contained = sanitize(&e.path);
     if contained.rel != e.path || contained.rewritten() {
@@ -153,7 +166,10 @@ fn compress_batch(buffers: &[Vec<u8>], compress: bool, jobs: usize) -> Vec<Optio
         return vec![None; buffers.len()];
     }
     if jobs <= 1 || buffers.len() <= 1 {
-        return buffers.iter().map(|b| Some(lz4_flex::compress(b))).collect();
+        return buffers
+            .iter()
+            .map(|b| Some(lz4_flex::compress(b)))
+            .collect();
     }
     let chunk = buffers.len().div_ceil(jobs).max(1);
     let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(buffers.len());
@@ -161,7 +177,9 @@ fn compress_batch(buffers: &[Vec<u8>], compress: bool, jobs: usize) -> Vec<Optio
         let mut handles = Vec::new();
         for part in buffers.chunks(chunk) {
             handles.push(scope.spawn(move || {
-                part.iter().map(|b| Some(lz4_flex::compress(b))).collect::<Vec<_>>()
+                part.iter()
+                    .map(|b| Some(lz4_flex::compress(b)))
+                    .collect::<Vec<_>>()
             }));
         }
         for handle in handles {
@@ -177,13 +195,15 @@ struct Built {
     offsets: Vec<(u32, u32)>,
     flags: Vec<u32>,
     blocks: Vec<(u32, u32)>,
+    /// Block layout: whether each entry was stored as `[4B size][LZ4]`.
+    compressed: Vec<bool>,
     compressed_entries: usize,
     resized: usize,
 }
 
-/// Legacy block store: append payload bytes to a 262144-byte window and hand
-/// full windows to a small parallel compressor instead of holding the whole
-/// archive in memory.
+/// Block store: append payload bytes to a `block_size` window and hand full
+/// windows to a small parallel compressor instead of holding the whole archive
+/// in memory.
 struct BlockSink<'a, W: Write> {
     out: &'a mut W,
     compress: bool,
@@ -237,59 +257,82 @@ impl<'a, W: Write> BlockSink<'a, W> {
     }
 }
 
-/// Legacy layout: payloads concatenated into LZ4-compressed blocks whose
-/// uncompressed offsets and sizes are recorded per entry.
-fn write_legacy<W: Write>(
+/// Block layout: payloads concatenated into LZ4-compressed blocks whose
+/// uncompressed offsets and sizes are recorded per entry. Wrapped-index
+/// archives additionally store some entries as `[4B size][LZ4]` inside the
+/// stream; their index flags say which ones.
+fn write_block<W: Write>(
     out: &mut W,
     input_dir: &Path,
     manifest: &Manifest,
     settings: &PackSettings,
+    block_size: usize,
+    wrapped: bool,
     rep: &Reporter,
 ) -> Result<Built> {
     let n = manifest.entries.len();
     if n == 0 {
         bail!("nothing to pack: the manifest has no entries");
     }
-    if settings.block_size == 0 {
+    if block_size == 0 {
         bail!("--block-size must be greater than 0");
     }
 
     let mut sink = BlockSink::new(out, settings.compress, settings.jobs);
     let mut offsets: Vec<(u32, u32)> = Vec::with_capacity(n);
+    let mut compressed = Vec::with_capacity(n);
     let mut pos: u64 = 16;
-    let mut cur: Vec<u8> = Vec::with_capacity(settings.block_size);
+    let mut cur: Vec<u8> = Vec::with_capacity(block_size);
     let mut resized = 0usize;
 
     for (done, e) in manifest.entries.iter().enumerate() {
         let path = entry_source(input_dir, e)?;
         let payload = fs::read(&path).with_context(|| {
-            format!("failed to read entry {} ({}) at {}", e.index, e.name, path.display())
+            format!(
+                "failed to read entry {} ({}) at {}",
+                e.index,
+                e.name,
+                path.display()
+            )
         })?;
         if payload.len() as u64 != e.size {
             resized += 1;
         }
-        if pos + payload.len() as u64 > u32::MAX as u64 {
-            bail!("legacy layout cannot address more than 4 GiB of payload (payload offset {pos})");
-        }
-        offsets.push((pos as u32, payload.len() as u32));
-        pos += payload.len() as u64;
 
-        // Chunk the uncompressed stream at exactly `block_size` (the shipping
-        // archives use 262144 B blocks); a payload longer than one block is
-        // split across blocks, and a payload may share a block with its
-        // neighbours. Oversized blocks are what the engine chokes on.
-        let mut rest: &[u8] = &payload;
+        let is_compressed = wrapped && e.compressed && !payload.is_empty();
+        let stored = if is_compressed {
+            let mut v = Vec::with_capacity(payload.len() + 8);
+            v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            v.extend_from_slice(&lz4_flex::compress(&payload));
+            v
+        } else {
+            payload
+        };
+        compressed.push(is_compressed);
+
+        if pos + stored.len() as u64 > u32::MAX as u64 {
+            bail!("block layout cannot address more than 4 GiB of payload (payload offset {pos})");
+        }
+        offsets.push((pos as u32, stored.len() as u32));
+        pos += stored.len() as u64;
+
+        // Chunk the stream at exactly `block_size` (262144 for current
+        // archives, 131072 for older wrapped-index ones); a payload longer
+        // than one block is split across blocks, and a payload may share a
+        // block with its neighbours. Oversized blocks are what the engine
+        // chokes on.
+        let mut rest: &[u8] = &stored;
         while !rest.is_empty() {
-            let space = settings.block_size - cur.len();
+            let space = block_size - cur.len();
             if space == 0 {
-                sink.push(std::mem::replace(&mut cur, Vec::with_capacity(settings.block_size)))?;
+                sink.push(std::mem::replace(&mut cur, Vec::with_capacity(block_size)))?;
                 continue;
             }
             let take = space.min(rest.len());
             cur.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
-            if cur.len() == settings.block_size {
-                sink.push(std::mem::replace(&mut cur, Vec::with_capacity(settings.block_size)))?;
+            if cur.len() == block_size {
+                sink.push(std::mem::replace(&mut cur, Vec::with_capacity(block_size)))?;
             }
         }
 
@@ -308,7 +351,8 @@ fn write_legacy<W: Write>(
         offsets,
         flags: Vec::new(),
         blocks: sink.blocks,
-        compressed_entries: 0,
+        compressed_entries: compressed.iter().filter(|&&c| c).count(),
+        compressed,
         resized,
     })
 }
@@ -417,7 +461,11 @@ fn write_direct<W: Write>(
     } else {
         (0..n).collect()
     };
-    let boundary = if dual { order.get(sec1.len()).copied() } else { None };
+    let boundary = if dual {
+        order.get(sec1.len()).copied()
+    } else {
+        None
+    };
 
     let mut offsets = vec![(0u32, 0u32); n];
     let mut flags = vec![0u32; n];
@@ -431,7 +479,12 @@ fn write_direct<W: Write>(
         let e = &manifest.entries[i];
         let path = entry_source(input_dir, e)?;
         let payload = fs::read(&path).with_context(|| {
-            format!("failed to read entry {} ({}) at {}", e.index, e.name, path.display())
+            format!(
+                "failed to read entry {} ({}) at {}",
+                e.index,
+                e.name,
+                path.display()
+            )
         })?;
         if payload.len() as u64 != e.size {
             resized += 1;
@@ -464,12 +517,13 @@ fn write_direct<W: Write>(
         offsets,
         flags,
         blocks: Vec::new(),
+        compressed: Vec::new(),
         compressed_entries,
         resized,
     })
 }
 
-fn build_legacy_index(
+fn build_block_index(
     manifest: &Manifest,
     offsets: &[(u32, u32)],
     blocks: &[(u32, u32)],
@@ -492,8 +546,8 @@ fn build_legacy_index(
     }
 
     let mut idx = Vec::new();
-    // The legacy entry records carry the index of the 262144-byte block the
-    // entry starts in, packed above the low six bits:
+    // The block-layout entry records carry the index of the 262144-byte block
+    // the entry starts in, packed above the low six bits:
     //   sec1: `flags = (block << 6) | low6`,  sec2: `extra = (block << 6) | low6`
     // (verified on first_res.pkg/core_res.pkg/game_script.pkg: 1930/1930,
     // 7186/7186, 10947/10948). It is positional, so it must be recomputed for
@@ -533,6 +587,64 @@ fn build_legacy_index(
     idx
 }
 
+fn push_u32_be(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+/// Older-client block index: the block table sits outside the LZ4-wrapped
+/// index, and each entry record is `hash16|off|size|flags` (plus `hash2` when
+/// `flags & 0x20`). `off` is relative to the data start at file offset 16.
+fn build_wrapped_index(manifest: &Manifest, built: &Built) -> Vec<u8> {
+    let n = manifest.entries.len();
+    let mut inner = Vec::new();
+    push_u32(&mut inner, n as u32);
+    for (i, m) in manifest.entries.iter().enumerate() {
+        inner.extend_from_slice(&hex_to_16(&m.idx.hash));
+        let off = built.offsets[i].0.saturating_sub(16);
+        push_u32(&mut inner, off);
+        push_u32(&mut inner, built.offsets[i].1);
+
+        let has_hash2 = m.idx.flags & 0x20 != 0
+            || m.idx
+                .hash2
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+        let mut flags = m.idx.flags & !1;
+        if built.compressed.get(i).copied().unwrap_or(false) {
+            flags |= 1;
+        }
+        if has_hash2 {
+            flags |= 0x20;
+        } else {
+            flags &= !0x20;
+        }
+        push_u32(&mut inner, flags);
+        if has_hash2 {
+            inner.extend_from_slice(&hex_to_16(m.idx.hash2.as_deref().unwrap_or("")));
+        }
+    }
+    push_u32(&mut inner, n as u32);
+    for (i, m) in manifest.entries.iter().enumerate() {
+        let name = m.name.as_bytes();
+        push_u32(&mut inner, name.len() as u32);
+        inner.extend_from_slice(name);
+        pad_to_4(&mut inner);
+        push_u32(&mut inner, i as u32);
+    }
+
+    let mut wrapper = Vec::with_capacity(20 + built.blocks.len() * 8 + 4 + inner.len());
+    wrapper.extend_from_slice(&[0u8; 16]);
+    push_u32_be(&mut wrapper, built.blocks.len() as u32);
+    for &(u, c) in &built.blocks {
+        push_u32_be(&mut wrapper, u);
+        push_u32_be(&mut wrapper, c);
+    }
+    wrapper.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+    wrapper.extend_from_slice(&lz4_flex::compress(&inner));
+    wrapper
+}
+
 fn build_direct_index(
     manifest: &Manifest,
     offsets: &[(u32, u32)],
@@ -557,7 +669,11 @@ fn build_direct_index(
     } else {
         (0..n).collect()
     };
-    let boundary = if dual { order.get(sec1.len()).copied() } else { None };
+    let boundary = if dual {
+        order.get(sec1.len()).copied()
+    } else {
+        None
+    };
 
     let mut pos_of = vec![0usize; n];
     for (p, &i) in order.iter().enumerate() {
@@ -618,7 +734,8 @@ fn verify_output(
     pkg.open()?;
     let quiet = rep.silenced();
     pkg.read_header(&quiet)?;
-    pkg.read_and_parse_index().context("verification: written index does not parse")?;
+    pkg.read_and_parse_index()
+        .context("verification: written index does not parse")?;
 
     if pkg.files.len() != manifest.entries.len() {
         bail!(
@@ -630,13 +747,20 @@ fn verify_output(
     for (i, m) in manifest.entries.iter().enumerate() {
         let entry = &pkg.files[i];
         if entry.name != m.name {
-            bail!("verification: entry {i} name {:?} != manifest {:?}", entry.name, m.name);
+            bail!(
+                "verification: entry {i} name {:?} != manifest {:?}",
+                entry.name,
+                m.name
+            );
         }
         let (data, _) = pkg.read_entry(i)?;
         let expected = fs::read(entry_source(input_dir, m)?)
             .with_context(|| format!("verification: failed to re-read entry {i} ({})", m.name))?;
         if data != expected {
-            bail!("verification: entry {i} ({}) payload differs after repack", m.name);
+            bail!(
+                "verification: entry {i} ({}) payload differs after repack",
+                m.name
+            );
         }
         if (i + 1) % 2000 == 0 || i + 1 == manifest.entries.len() {
             rep.progress_line(format!("  verify {}/{}", i + 1, manifest.entries.len()));
@@ -658,7 +782,10 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Resul
         if file_type.is_dir() {
             collect_files(root, &path, out)?;
         } else if file_type.is_file() {
-            let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            let rel = path
+                .strip_prefix(root)?
+                .to_string_lossy()
+                .replace('\\', "/");
             if rel == crate::manifest::MANIFEST_FILE {
                 continue;
             }
@@ -672,7 +799,14 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Resul
 /// `.pkg`: entry names are the relative paths (sorted), every payload is raw,
 /// and the header fields come from the caller — mirror the archive slot the new
 /// file is meant to occupy.
-pub fn build_manifest_from_dir(dir: &Path, layout: Layout, field0: u32, version: u32) -> Result<Manifest> {
+pub fn build_manifest_from_dir(
+    dir: &Path,
+    layout: Layout,
+    pkg_version: u32,
+    pkg_type: u32,
+    index_format: IndexFormat,
+    block_size: usize,
+) -> Result<Manifest> {
     let mut files = Vec::new();
     collect_files(dir, dir, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -710,7 +844,11 @@ pub fn build_manifest_from_dir(dir: &Path, layout: Layout, field0: u32, version:
             size: *size,
             archive_size: *size,
             path: name.clone(),
-            stored: if *size == 0 { Stored::Empty } else { Stored::Raw },
+            stored: if *size == 0 {
+                Stored::Empty
+            } else {
+                Stored::Raw
+            },
             rewritten: false,
             notes: Vec::new(),
             idx: IndexRaw::default(),
@@ -725,11 +863,13 @@ pub fn build_manifest_from_dir(dir: &Path, layout: Layout, field0: u32, version:
         source: SourceInfo {
             path: dir.display().to_string(),
             file_size: 0,
-            field0,
-            version,
+            pkg_version,
+            pkg_type,
             index_offset: 0,
             index_size: 0,
             layout,
+            index_format,
+            block_size: block_size as u32,
             entry_count: entries.len(),
             block_count: 0,
         },
@@ -756,17 +896,44 @@ pub fn pack(
     let manifest = if manifest_path.exists() {
         Manifest::load(&manifest_path)?
     } else if settings.create {
-        let layout = settings.layout.unwrap_or(Layout::Legacy);
-        let field0 = settings.field0.unwrap_or(DEFAULT_FIELD0);
-        let version = settings.version.unwrap_or(DEFAULT_VERSION);
-        let manifest = build_manifest_from_dir(input_dir, layout, field0, version)?;
+        let layout = settings.layout.unwrap_or(Layout::Block);
+        let pkg_version = settings.pkg_version.unwrap_or(DEFAULT_PKG_VERSION);
+        let pkg_type =
+            settings
+                .pkg_type
+                .unwrap_or(if settings.index_format == Some(IndexFormat::Wrapped) {
+                    73
+                } else {
+                    DEFAULT_PKG_TYPE
+                });
+        let index_format = settings.index_format.unwrap_or(if pkg_type & 0xC0 == 0x40 {
+            IndexFormat::Wrapped
+        } else {
+            IndexFormat::Inline
+        });
+        let block_size = settings
+            .block_size
+            .unwrap_or(if index_format == IndexFormat::Wrapped {
+                WRAPPED_BLOCK_SIZE
+            } else {
+                DEFAULT_BLOCK_SIZE
+            });
+        let manifest = build_manifest_from_dir(
+            input_dir,
+            layout,
+            pkg_version,
+            pkg_type,
+            index_format,
+            block_size,
+        )?;
         rep.line(format!(
-            "[*] No manifest found - building a new archive from {} ({} entries, layout {}, field0 {}, version {})",
+            "[*] No manifest found - building a new archive from {} ({} entries, layout {}, index {}, pkg_version {}, pkg_type {})",
             input_dir.display(),
             manifest.entries.len(),
             layout.as_str(),
-            field0,
-            version
+            index_format.as_str(),
+            pkg_version,
+            pkg_type
         ));
         match serde_json::to_string_pretty(&manifest)
             .map_err(anyhow::Error::from)
@@ -795,22 +962,62 @@ pub fn pack(
     }
 
     let layout = settings.layout.unwrap_or(manifest.source.layout);
-    if layout == Layout::Legacy && settings.block_size != DEFAULT_BLOCK_SIZE {
+    let source_type = manifest.source.pkg_type;
+    let effective_type = settings.pkg_type.unwrap_or(source_type);
+    let index_format = if layout == Layout::Block {
+        settings.index_format.unwrap_or_else(|| {
+            if effective_type & 0xC0 == 0x40 {
+                IndexFormat::Wrapped
+            } else {
+                manifest.source.index_format
+            }
+        })
+    } else {
+        if settings.index_format == Some(IndexFormat::Wrapped) {
+            bail!("--index-format wrapped is only valid with the block layout");
+        }
+        IndexFormat::Inline
+    };
+    let block_size = settings.block_size.unwrap_or_else(|| {
+        if layout == Layout::Block && index_format == IndexFormat::Wrapped {
+            let recorded = manifest.source.block_size as usize;
+            if manifest.source.index_format == IndexFormat::Wrapped && recorded > 0 {
+                recorded
+            } else {
+                WRAPPED_BLOCK_SIZE
+            }
+        } else {
+            DEFAULT_BLOCK_SIZE
+        }
+    });
+    if layout == Layout::Block && block_size == 0 {
+        bail!("--block-size must be greater than 0");
+    }
+    if layout == Layout::Block
+        && index_format == IndexFormat::Inline
+        && block_size != DEFAULT_BLOCK_SIZE
+    {
         rep.warn(format!(
-            "every shipping archive uses {DEFAULT_BLOCK_SIZE}-byte blocks and only that size is known to load; requested {}",
-            settings.block_size
+            "current block archives use {DEFAULT_BLOCK_SIZE}-byte blocks; requested {block_size}"
         ));
     }
-    let field0 = settings.field0.unwrap_or(manifest.source.field0);
-    let version = settings.version.unwrap_or(manifest.source.version);
+    let pkg_version = settings.pkg_version.unwrap_or(manifest.source.pkg_version);
+    let pkg_type = match settings.pkg_type {
+        Some(value) => value,
+        None if index_format == IndexFormat::Wrapped && source_type & 0xC0 == 0x40 => source_type,
+        None if index_format == IndexFormat::Wrapped => 73,
+        None => source_type,
+    };
 
     rep.line(format!(
-        "[*] Packing {} entries from {} as {} (field0={}, version={}, jobs={}) ...",
+        "[*] Packing {} entries from {} as {} (index {}, pkg_version={}, pkg_type={}, block_size={}, jobs={}) ...",
         manifest.entries.len(),
         input_dir.display(),
         layout.as_str(),
-        field0,
-        version,
+        index_format.as_str(),
+        pkg_version,
+        pkg_type,
+        block_size,
         settings.jobs
     ));
 
@@ -822,38 +1029,64 @@ pub fn pack(
     out.write_all(&[0u8; 16])?;
 
     let built = match layout {
-        Layout::Legacy => write_legacy(&mut out, input_dir, &manifest, settings, rep)?,
+        Layout::Block => write_block(
+            &mut out,
+            input_dir,
+            &manifest,
+            settings,
+            block_size,
+            index_format == IndexFormat::Wrapped,
+            rep,
+        )?,
         Layout::Direct28 => write_direct(&mut out, input_dir, &manifest, settings, false, rep)?,
         Layout::Dual44_28 => write_direct(&mut out, input_dir, &manifest, settings, true, rep)?,
     };
 
-    let index = match layout {
-        Layout::Legacy => {
-            build_legacy_index(&manifest, &built.offsets, &built.blocks, settings.block_size)
+    let index_bytes = match layout {
+        Layout::Block => {
+            if index_format == IndexFormat::Wrapped {
+                build_wrapped_index(&manifest, &built)
+            } else {
+                compress_index(&build_block_index(
+                    &manifest,
+                    &built.offsets,
+                    &built.blocks,
+                    block_size,
+                ))
+            }
         }
-        Layout::Direct28 => build_direct_index(&manifest, &built.offsets, &built.flags, false),
-        Layout::Dual44_28 => build_direct_index(&manifest, &built.offsets, &built.flags, true),
+        Layout::Direct28 => compress_index(&build_direct_index(
+            &manifest,
+            &built.offsets,
+            &built.flags,
+            false,
+        )),
+        Layout::Dual44_28 => compress_index(&build_direct_index(
+            &manifest,
+            &built.offsets,
+            &built.flags,
+            true,
+        )),
     };
-    let index_comp = compress_index(&index);
     let index_offset = 16u64 + built.data_len;
-    let file_bytes = index_offset + index_comp.len() as u64;
+    let file_bytes = index_offset + index_bytes.len() as u64;
     if file_bytes > u32::MAX as u64 {
         let _ = fs::remove_file(&tmp);
         bail!(
             "the format cannot address an index beyond 4 GiB (index offset {} + size {})",
             index_offset,
-            index_comp.len()
+            index_bytes.len()
         );
     }
 
-    out.write_all(&index_comp)?;
+    out.write_all(&index_bytes)?;
     out.flush()?;
     let mut file = out.into_inner().map_err(|e| e.into_error())?;
     file.seek(SeekFrom::Start(0))?;
-    file.write_all(&field0.to_le_bytes())?;
-    file.write_all(&version.to_le_bytes())?;
+    file.write_all(&pkg_version.to_le_bytes())?;
+    file.write_all(&pkg_type.to_le_bytes())?;
     file.write_all(&(index_offset as u32).to_le_bytes())?;
-    file.write_all(&(index_comp.len() as u32).to_le_bytes())?;
+    file.write_all(&(index_bytes.len() as u32).to_le_bytes())?;
     file.flush()?;
     drop(file);
 
@@ -863,8 +1096,9 @@ pub fn pack(
     let mut stats = PackStats {
         entries: manifest.entries.len(),
         layout: layout.as_str().to_string(),
+        index_format: index_format.as_str().to_string(),
         data_bytes: built.data_len,
-        index_bytes: index_comp.len() as u64,
+        index_bytes: index_bytes.len() as u64,
         file_bytes,
         blocks: built.blocks.len(),
         compressed_entries: built.compressed_entries,
@@ -878,10 +1112,11 @@ pub fn pack(
     }
 
     rep.line(format!(
-        "[+] Wrote {} ({} entries, layout {}, {} bytes: {} data + {} index, {} blocks, {} resized)",
+        "[+] Wrote {} ({} entries, layout {}, index {}, {} bytes: {} data + {} index, {} blocks, {} resized)",
         output.display(),
         stats.entries,
         stats.layout,
+        stats.index_format,
         stats.file_bytes,
         stats.data_bytes,
         stats.index_bytes,

@@ -45,8 +45,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use crate::container::{decode_texture_with, parse_container, strip_container, DecodeOptions, DecodeSkip};
-use crate::manifest::{MANIFEST_FILE, Manifest, Stored};
+use crate::container::{
+    decode_texture_with, parse_container, strip_container, DecodeOptions, DecodeSkip,
+};
+use crate::manifest::{Manifest, Stored, MANIFEST_FILE};
 use crate::paths::sanitize;
 use crate::pkg::PkgFile;
 use crate::report::{Reporter, MAX_WARN_LINES};
@@ -102,7 +104,11 @@ impl PayloadOptions {
     /// Payload exactly as the archive stores it, container kept — the form
     /// `extract --raw` writes and `pack` consumes.
     pub fn as_stored() -> Self {
-        Self { keep_container: true, decode_textures: false, keep_zero_alpha: false }
+        Self {
+            keep_container: true,
+            decode_textures: false,
+            keep_zero_alpha: false,
+        }
     }
 
     /// Container header stripped (the default): the resource's own bytes.
@@ -112,12 +118,18 @@ impl PayloadOptions {
 
     /// Stripped, with texture containers decoded to PNG.
     pub fn decoded() -> Self {
-        Self { keep_container: false, decode_textures: true, keep_zero_alpha: false }
+        Self {
+            keep_container: false,
+            decode_textures: true,
+            keep_zero_alpha: false,
+        }
     }
 
     /// The decoder knobs these options imply.
     pub fn decode_options(self) -> DecodeOptions {
-        DecodeOptions { keep_zero_alpha: self.keep_zero_alpha }
+        DecodeOptions {
+            keep_zero_alpha: self.keep_zero_alpha,
+        }
     }
 }
 
@@ -168,8 +180,19 @@ pub struct RemoteTarget {
 }
 
 impl RemoteTarget {
-    pub fn new(index: usize, name: impl Into<String>, hash: impl Into<String>, compressed: bool) -> Self {
-        Self { index, name: name.into(), hash: hash.into(), compressed, rel: None }
+    pub fn new(
+        index: usize,
+        name: impl Into<String>,
+        hash: impl Into<String>,
+        compressed: bool,
+    ) -> Self {
+        Self {
+            index,
+            name: name.into(),
+            hash: hash.into(),
+            compressed,
+            rel: None,
+        }
     }
 
     /// `asset_cache`-relative path for this resource (`<h[0:2]>/<h>`).
@@ -313,7 +336,12 @@ pub fn remote_targets_from_pkg(pkg: &PkgFile) -> (Vec<RemoteTarget>, usize) {
         }
         let hash = entry.record.hash_hex();
         if is_usable_hash(&hash) {
-            targets.push(RemoteTarget::new(i, &entry.name, hash, entry.record.flags & 1 == 1));
+            targets.push(RemoteTarget::new(
+                i,
+                &entry.name,
+                hash,
+                entry.record.flags & 1 == 1,
+            ));
         } else {
             no_hash += 1;
         }
@@ -423,9 +451,7 @@ fn apply_payload(
         Some((_hdr, _payload, meta)) => {
             if opts.decode_textures && meta.container_type == 2 {
                 match decode_texture_with(&data, opts.decode_options()) {
-                    Ok(tex) => {
-                        return (tex.png, PayloadKind::Decoded, None, tex.opaque_zero_alpha)
-                    }
+                    Ok(tex) => return (tex.png, PayloadKind::Decoded, None, tex.opaque_zero_alpha),
                     Err(skip) if !skip.is_expected() => {
                         return (
                             strip_container(&data).to_vec(),
@@ -437,7 +463,12 @@ fn apply_payload(
                     Err(_) => {}
                 }
             }
-            (strip_container(&data).to_vec(), PayloadKind::Stripped, None, false)
+            (
+                strip_container(&data).to_vec(),
+                PayloadKind::Stripped,
+                None,
+                false,
+            )
         }
         None => (data, PayloadKind::AsStored, None, false),
     }
@@ -528,7 +559,11 @@ pub fn download(
     rep: &Reporter,
 ) -> Result<DownloadStats> {
     let total = targets.len();
-    let mut stats = DownloadStats { total, no_hash, ..Default::default() };
+    let mut stats = DownloadStats {
+        total,
+        no_hash,
+        ..Default::default()
+    };
 
     let mut targets = targets;
     for t in &mut targets {
@@ -783,7 +818,10 @@ fn write_bytes(dest: &Path, data: &[u8]) -> Result<()> {
 }
 
 fn tmp_path(dest: &Path) -> PathBuf {
-    let mut name = dest.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    let mut name = dest
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
     name.push(".part");
     dest.with_file_name(name)
 }
@@ -793,7 +831,14 @@ mod tests {
     use super::*;
     use crate::manifest::{ExtractOptions, IndexRaw, Layout, ManifestEntry, SourceInfo};
 
-    fn entry(index: usize, name: &str, size: u64, stored: Stored, hash: &str, flags: u32) -> ManifestEntry {
+    fn entry(
+        index: usize,
+        name: &str,
+        size: u64,
+        stored: Stored,
+        hash: &str,
+        flags: u32,
+    ) -> ManifestEntry {
         ManifestEntry {
             index,
             name: name.into(),
@@ -803,7 +848,12 @@ mod tests {
             stored,
             rewritten: false,
             notes: vec![],
-            idx: IndexRaw { hash: hash.into(), hash2: None, flags, table: Some("sec1".into()) },
+            idx: IndexRaw {
+                hash: hash.into(),
+                hash2: None,
+                flags,
+                table: Some("sec1".into()),
+            },
             compressed: flags & 1 == 1,
         }
     }
@@ -816,11 +866,13 @@ mod tests {
             source: SourceInfo {
                 path: "x".into(),
                 file_size: 0,
-                field0: 0,
-                version: 0,
+                pkg_version: 0,
+                pkg_type: 0,
                 index_offset: 0,
                 index_size: 0,
-                layout: Layout::Legacy,
+                layout: Layout::Block,
+                index_format: Default::default(),
+                block_size: crate::manifest::default_block_size(),
                 entry_count: entries.len(),
                 block_count: 0,
             },
@@ -886,10 +938,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mnpkg-dl-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let m = manifest(vec![
-            entry(0, "resources/minigame/remotes/a.mat", 0, Stored::Empty, &"ab".repeat(16), 0x3E403),
-            entry(1, "resources/minigame/remotes/b.mat", 0, Stored::Empty, &"0".repeat(32), 1),
+            entry(
+                0,
+                "resources/minigame/remotes/a.mat",
+                0,
+                Stored::Empty,
+                &"ab".repeat(16),
+                0x3E403,
+            ),
+            entry(
+                1,
+                "resources/minigame/remotes/b.mat",
+                0,
+                Stored::Empty,
+                &"0".repeat(32),
+                1,
+            ),
             entry(2, "a/real.bin", 100, Stored::Raw, &"cd".repeat(16), 0),
-            entry(3, "resources/minigame/remotes/c.mat", 0, Stored::Empty, &"cd".repeat(16), 0x3E402),
+            entry(
+                3,
+                "resources/minigame/remotes/c.mat",
+                0,
+                Stored::Empty,
+                &"cd".repeat(16),
+                0x3E402,
+            ),
         ]);
         m.write_to(&dir).unwrap();
 
@@ -906,8 +979,18 @@ mod tests {
     #[test]
     fn pattern_matches_across_separators_like_list() {
         let targets = vec![
-            RemoteTarget::new(0, "resources/minigame/remotes/entity/avatar/1000_3159/x.mat", "ab".repeat(16), false),
-            RemoteTarget::new(1, "resources/minigame/remotes/entity/weapon/2000_234/y.mat", "ab".repeat(16), false),
+            RemoteTarget::new(
+                0,
+                "resources/minigame/remotes/entity/avatar/1000_3159/x.mat",
+                "ab".repeat(16),
+                false,
+            ),
+            RemoteTarget::new(
+                1,
+                "resources/minigame/remotes/entity/weapon/2000_234/y.mat",
+                "ab".repeat(16),
+                false,
+            ),
         ];
         let kept = filter_targets(targets, Some("*1000_3159*"), None);
         assert_eq!(kept.len(), 1);
@@ -926,8 +1009,14 @@ mod tests {
     fn explicit_rel_beats_the_layout() {
         let mut t = RemoteTarget::new(0, "a/b.mat", "ab".repeat(16), false);
         t.rel = Some("allocated/dup1.mat".into());
-        assert_eq!(dest_rel(&t, DownloadLayout::Mirror).unwrap(), "allocated/dup1.mat");
-        assert_eq!(dest_rel(&t, DownloadLayout::Cache).unwrap(), "allocated/dup1.mat");
+        assert_eq!(
+            dest_rel(&t, DownloadLayout::Mirror).unwrap(),
+            "allocated/dup1.mat"
+        );
+        assert_eq!(
+            dest_rel(&t, DownloadLayout::Cache).unwrap(),
+            "allocated/dup1.mat"
+        );
     }
 
     #[test]
@@ -966,12 +1055,22 @@ mod tests {
     #[test]
     fn stripping_is_the_default_and_decoding_is_a_separate_switch() {
         let tex = texture_container(2, 2);
-        assert!(parse_container(&tex).is_some(), "fixture must parse as a container");
+        assert!(
+            parse_container(&tex).is_some(),
+            "fixture must parse as a container"
+        );
 
         let (out, kind, skip, _) = apply_payload(tex.clone(), false, PayloadOptions::stripped());
-        assert_eq!(kind, PayloadKind::Stripped, "the container header is stripped by default");
+        assert_eq!(
+            kind,
+            PayloadKind::Stripped,
+            "the container header is stripped by default"
+        );
         assert_eq!(out.len(), 16);
-        assert!(skip.is_none(), "nothing to report when decoding was not asked for");
+        assert!(
+            skip.is_none(),
+            "nothing to report when decoding was not asked for"
+        );
 
         let (out, kind, _, _) = apply_payload(tex.clone(), false, PayloadOptions::as_stored());
         assert_eq!(kind, PayloadKind::AsStored);
@@ -986,7 +1085,11 @@ mod tests {
         let mut serialized = 1u32.to_le_bytes().to_vec();
         serialized.extend_from_slice(&(body.len() as u32).to_le_bytes());
         serialized.extend_from_slice(&body);
-        assert_eq!(serialized.len(), 48, "containers are only recognised at >= 48 bytes");
+        assert_eq!(
+            serialized.len(),
+            48,
+            "containers are only recognised at >= 48 bytes"
+        );
         let (out, kind, _, _) = apply_payload(serialized, false, PayloadOptions::stripped());
         assert_eq!(kind, PayloadKind::Stripped);
         assert_eq!(out, body);
@@ -1001,7 +1104,10 @@ mod tests {
     fn zero_alpha_textures_are_written_opaque_unless_asked_otherwise() {
         // 2x2 RGBA32 (asset_type 0x04) whose alpha is 0 on every pixel, as the
         // shipping CRN textures carry it (a one-entry alpha palette of 0).
-        let payload: Vec<u8> = [10u8, 20, 30, 0, 40, 50, 60, 0, 70, 80, 90, 0, 100, 110, 120, 0].to_vec();
+        let payload: Vec<u8> = [
+            10u8, 20, 30, 0, 40, 50, 60, 0, 70, 80, 90, 0, 100, 110, 120, 0,
+        ]
+        .to_vec();
         let tex = texture_container_with(0x04, 2, 2, &payload);
         // The stored stream is bottom-up; row order does not matter for alpha.
 
@@ -1014,18 +1120,30 @@ mod tests {
             "the readable form is opaque, not blank"
         );
         let rgb: Vec<[u8; 3]> = img.pixels().map(|p| [p.0[0], p.0[1], p.0[2]]).collect();
-        assert!(rgb.contains(&[10, 20, 30]) && rgb.contains(&[100, 110, 120]), "RGB is untouched");
+        assert!(
+            rgb.contains(&[10, 20, 30]) && rgb.contains(&[100, 110, 120]),
+            "RGB is untouched"
+        );
 
-        let keep = PayloadOptions { keep_zero_alpha: true, ..PayloadOptions::decoded() };
+        let keep = PayloadOptions {
+            keep_zero_alpha: true,
+            ..PayloadOptions::decoded()
+        };
         let (out, _, _, opaque) = apply_payload(tex, false, keep);
         assert!(!opaque);
         let img = image::load_from_memory(&out).unwrap().to_rgba8();
-        assert!(img.pixels().all(|p| p.0[3] == 0), "--keep-zero-alpha keeps the decoded zeros");
+        assert!(
+            img.pixels().all(|p| p.0[3] == 0),
+            "--keep-zero-alpha keeps the decoded zeros"
+        );
     }
 
     #[test]
     fn a_partly_transparent_texture_keeps_its_alpha() {
-        let payload: Vec<u8> = [10u8, 20, 30, 0, 40, 50, 60, 128, 70, 80, 90, 255, 100, 110, 120, 0].to_vec();
+        let payload: Vec<u8> = [
+            10u8, 20, 30, 0, 40, 50, 60, 128, 70, 80, 90, 255, 100, 110, 120, 0,
+        ]
+        .to_vec();
         let tex = texture_container_with(0x04, 2, 2, &payload);
         let (out, _, _, opaque) = apply_payload(tex, false, PayloadOptions::decoded());
         assert!(!opaque, "only an all-zero alpha channel is promoted");
@@ -1043,8 +1161,17 @@ mod tests {
 
     #[test]
     fn expected_kind_describes_what_the_options_produce() {
-        assert_eq!(expected_kind(PayloadOptions::as_stored()), PayloadKind::AsStored);
-        assert_eq!(expected_kind(PayloadOptions::stripped()), PayloadKind::Stripped);
-        assert_eq!(expected_kind(PayloadOptions::decoded()), PayloadKind::Decoded);
+        assert_eq!(
+            expected_kind(PayloadOptions::as_stored()),
+            PayloadKind::AsStored
+        );
+        assert_eq!(
+            expected_kind(PayloadOptions::stripped()),
+            PayloadKind::Stripped
+        );
+        assert_eq!(
+            expected_kind(PayloadOptions::decoded()),
+            PayloadKind::Decoded
+        );
     }
 }

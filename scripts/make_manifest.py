@@ -4,10 +4,12 @@
 Use this when you want to build a *new* .pkg from your own files instead of
 repacking an archive that was unpacked with `mnpkgtools extract --raw`.
 
-    python3 scripts/make_manifest.py <src_dir> [manifest_path] [layout] [field0] [version]
+    python3 scripts/make_manifest.py <src_dir> [manifest_path] [layout] [pkg_version] [pkg_type] [index_format] [block_size]
 
-Defaults: manifest_path = <src_dir>/mnpkgtools.manifest.json, layout = legacy,
-field0 = 160086, version = 9 (the values `game_script.pkg` carries).
+Defaults: manifest_path = <src_dir>/mnpkgtools.manifest.json, layout = block,
+pkg_version = 160086, pkg_type = 9, index_format = inline, block_size = 262144
+(the values current `game_script.pkg` carries). Older clients use pkg_type 73/76
+with index_format = wrapped and block_size = 131072.
 
 Entry order is the sorted file list; every file is recorded as `raw`, which is
 what `mnpkgtools pack` requires. An existing mnpkgtools.manifest.json inside
@@ -48,9 +50,11 @@ def main():
         return 2
     src = sys.argv[1]
     out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(src, "mnpkgtools.manifest.json")
-    layout = sys.argv[3] if len(sys.argv) > 3 else "legacy"
-    field0 = int(sys.argv[4]) if len(sys.argv) > 4 else 160086
-    version = int(sys.argv[5]) if len(sys.argv) > 5 else 9
+    layout = sys.argv[3] if len(sys.argv) > 3 else "block"
+    pkg_version = int(sys.argv[4]) if len(sys.argv) > 4 else 160086
+    pkg_type = int(sys.argv[5]) if len(sys.argv) > 5 else 9
+    index_format = sys.argv[6] if len(sys.argv) > 6 else "inline"
+    block_size = int(sys.argv[7]) if len(sys.argv) > 7 else (131072 if index_format == "wrapped" else 262144)
 
     names = []
     for root, dirs, files in os.walk(src):
@@ -95,11 +99,13 @@ def main():
         "source": {
             "path": os.path.basename(out),
             "file_size": 0,
-            "field0": field0,
-            "version": version,
+            "pkg_version": pkg_version,
+            "pkg_type": pkg_type,
             "index_offset": 0,
             "index_size": 0,
             "layout": layout,
+            "index_format": index_format,
+            "block_size": block_size,
             "entry_count": len(entries),
             "block_count": 0,
         },
@@ -113,7 +119,7 @@ def main():
     }
     with open(out, "w") as fh:
         json.dump(manifest, fh, indent=1)
-    print(f"wrote {out}: {len(entries)} entries, layout={layout}, field0={field0}, version={version}")
+    print(f"wrote {out}: {len(entries)} entries, layout={layout}, index={index_format}, pkg_version={pkg_version}, pkg_type={pkg_type}")
     print(f"now run: mnpkgtools pack {src} --output NEW.pkg --verify")
     return 0
 

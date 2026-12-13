@@ -25,7 +25,7 @@ mnpkgtools extract <pkg> --output DIR --raw [--jobs N]
 mnpkgtools extract <pkg> --output DIR --decode-textures [--images-only]
 
 # 回包（按 manifest 还原名称/顺序/索引字段；--verify 重新读回逐条比对）
-mnpkgtools pack DIR --output OUT.pkg [--create] [--layout legacy|direct28|dual44_28] [--verify] [--jobs N]
+mnpkgtools pack DIR --output OUT.pkg [--create] [--layout block|direct28|dual44_28] [--index-format inline|wrapped] [--verify] [--jobs N]
 
 mnpkgtools extract-one <pkg> <index|name-pattern> -o FILE
 
@@ -73,13 +73,19 @@ mnpkgtools xxtea       <in> -o <out>
   `extract` 把条目切成 256 条的块分给 worker，每个 worker 自带独立文件句柄和 1 MiB 块缓存；
   `pack` 边读边写、按批并行 LZ4，不再把整包 payload 读进内存再复制一份——`common_res.pkg`
   这类 1.5 GB 未压缩的包，峰值内存从约 2× 包体积降到几十 MiB。输出与串行版逐字节一致。
-- **legacy 块尺寸保持 262144**（`--block-size` 默认值，也是所有实包的取值）：引擎只认这个尺寸，
-  回包会把未压缩流严格切成 262144 字节块（大文件跨块）；块过大时游戏会报
-  `Package Asset Read File Error`。
-- 包头 `u32[0]` 是引擎认的**包版本**（启动日志 `first package version %d`，当前构建 160086）；
-  `--field0` / `--pkg-version` 可覆盖，默认继承源包。
-- 支持三种索引布局：`legacy`（`game_script.pkg`/`first_res.pkg`）、`direct28`（`material_res.pkg`）、
-  `dual44_28`（`engine_res.pkg`）。
+- **block 块尺寸**：当前版本的 block 布局用 262144 字节块（`--block-size` 默认值）；老版本客户端
+  （pkg type 73/76，wrapped 索引）用 131072 字节块。回包会把未压缩流严格切成对应尺寸的块
+  （大文件跨块）；块过大时游戏会报 `Package Asset Read File Error`。
+- 包头 `u32[0]` 是引擎认的 **pkg version**（启动日志 `first package version %d`，当前构建 160086）；
+  `u32[1]` 是 **pkg type**（当前 9/12，老版本 73/76）。`--pkg-version` / `--pkg-type` 可覆盖，
+  默认继承源包；兼容旧参数名 `--field0` / `--version`。
+- 支持三种索引布局：`block`（`game_script.pkg`/`first_res.pkg`/`common_res.pkg` 等）、`direct28`
+  （`material_res.pkg`）、`dual44_28`（`engine_res.pkg`）。`block` 有两种索引编码：当前客户端的
+  `inline`，以及老客户端（1.42–1.46）的 `wrapped`（块表在 LZ4 索引外、条目可带 hash2、条目自身可 LZ4）；
+  读取时按 pkg type 自动识别，回包时从 manifest 继承，`--index-format` 可显式指定。
+- **多版本支持**：`extract`/`list`/`info`/`extract-one` 可直接读 1.42 到当前版本的 block/direct 包；
+  老版本的 wrapped 索引会还原成同样的条目/名称/偏移，`extract --raw` 后的 manifest 记录
+  `index_format` 与 `block_size`，`pack` 会按原格式写回（老客户端仍可加载）。
 - **下载远程资源（`download`）**：pkg 里的零长度条目（如 `resources/minigame/remotes/...`）是占位符，
   真正的字节在 CDN 上。工具按索引记录里的 **16 字节 hash** 直取：`<base>/<hash>`（默认
   `https://engine.mini1.cn/assets`），**无需登录/签名**。默认 `--layout mirror` 按资源原路径写回；
@@ -92,7 +98,9 @@ mnpkgtools xxtea       <in> -o <out>
 
 ```bash
 mnpkgtools pack mypkg_src --output mypkg.pkg --create --verify          # 无需先解包，也不用写 manifest
-mnpkgtools pack mypkg_src --output mypkg.pkg --create --layout direct28 --field0 1 --version 1
+mnpkgtools pack mypkg_src --output mypkg.pkg --create --layout direct28 --pkg-version 1 --pkg-type 1
+mnpkgtools pack mypkg_src --output mypkg.pkg --create --layout block --index-format wrapped \
+    --pkg-version 72679 --pkg-type 73 --block-size 131072              # 老版本客户端
 ```
 
 - `--create` 在 manifest 不存在时按目录生成（条目名=相对路径、按名排序、全部 raw、0 字节文件保留），
@@ -100,13 +108,13 @@ mnpkgtools pack mypkg_src --output mypkg.pkg --create --layout direct28 --field0
   `python3 scripts/make_manifest.py` 先生成再编辑。
 - 生成阶段即拒绝会被净化的名字（`..`、盘符、控制字符、Windows 保留名 `con.txt` 等）与空目录；
   符号链接不打包。
-- 头部 `field0/version` 建议镜像目标槽位（`--field0/--version` 可覆盖，默认 160086/9）；
-  布局选 `legacy`（小文件多）或 `direct28`（单文件独立寻址）。
+- 头部 `pkg_version/pkg_type` 建议镜像目标槽位（`--pkg-version/--pkg-type` 可覆盖，默认 160086/9）；
+  布局选 `block`（小文件多，当前 inline / 老版本 wrapped）或 `direct28`（单文件独立寻址）。
 - 新包能否被游戏加载取决于客户端编译死的 pkg 表（名称/期望版本）。
 
 ## 测试
 
 ```bash
-cargo test          # 单元测试 + tests/roundtrip.rs（三布局合成往返、路径穿越负例）
+cargo test          # 单元测试 + tests/roundtrip.rs（三布局 + wrapped 编码往返、路径穿越负例）
 cd gui && flutter test
 ```
