@@ -1,0 +1,18 @@
+[package]
+name = "mnpkgtools"
+version = "0.2.0"
+edition = "2021"
+description = "MNPkgTools - Mini World .pkg resource toolkit (unpack / repack / inspect)"
+
+[dependencies]
+anyhow = "1"
+byteorder = "1"
+clap = { version = "4", features = ["derive"] }
+lz4_flex = "0.11"
+image = "0.25"
+texture2ddecoder = { path = "./third_party/texture2ddecoder" }
+walkdir = "2"
+glob-match = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
