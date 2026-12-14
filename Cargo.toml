@@ -3,6 +3,8 @@ name = "mnpkgtools"
 version = "0.2.0"
 edition = "2021"
 description = "MNPkgTools - Mini World .pkg resource toolkit (unpack / repack / inspect)"
+license = "MIT"
+repository = "https://github.com/ReYueY1ng/MNPkgTools"
 
 [dependencies]
 anyhow = "1"

@@ -116,3 +116,18 @@ mnpkgtools pack mypkg_src --output mypkg.pkg --create --layout block --index-for
 ```bash
 cargo test          # 单元测试 + tests/roundtrip.rs（三布局 + wrapped 编码往返、路径穿越负例）
 ```
+
+## CI 与预发布
+
+`.github/workflows/ci.yml` 在 Linux/Windows 上执行测试与 release 构建，并用 Android NDK
+交叉编译 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三个 ABI。推送 `v*` 标签时，所有构建通过后会
+自动创建带二进制附件的 GitHub **pre-release**：
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+## License
+
+MIT，见 [LICENSE](LICENSE)。
