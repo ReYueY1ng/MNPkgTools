@@ -44,7 +44,6 @@ mnpkgtools extract <pkg> -o DIR --raw --download-remote [--download-from-cache a
                                               [--download-base-url URL] [--download-jobs N]
 
 mnpkgtools dump-index  <pkg> -o index.bin
-mnpkgtools xxtea       <in> -o <out>
 ```
 
 要点：
