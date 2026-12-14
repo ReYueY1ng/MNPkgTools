@@ -591,6 +591,7 @@ pub fn download(
     let results = fetch_all(&targets, output, settings.payload, &settings.source, rep)?;
 
     let mut report_lines = String::new();
+    let want_report = settings.report.is_some();
     for (target, fetched) in targets.iter().zip(results.iter()) {
         match fetched.outcome {
             Outcome::Downloaded => {
@@ -619,18 +620,24 @@ pub fn download(
         if fetched.zero_alpha_opaque {
             stats.zero_alpha_opaque += 1;
         }
-        let record = json!({
-            "index": target.index,
-            "name": target.name,
-            "hash": target.hash,
-            "outcome": outcome_word(fetched.outcome),
-            "detail": fetched.detail,
-            "bytes": fetched.bytes,
-            "payload": fetched.kind.as_str(),
-        });
-        rep.event(json!({ "event": "entry", "rel": target.rel, "data": record }));
-        report_lines.push_str(&record.to_string());
-        report_lines.push('\n');
+        let make_record = || {
+            json!({
+                "index": target.index,
+                "name": target.name,
+                "hash": target.hash,
+                "outcome": outcome_word(fetched.outcome),
+                "detail": fetched.detail,
+                "bytes": fetched.bytes,
+                "payload": fetched.kind.as_str(),
+            })
+        };
+        if rep.is_json() {
+            rep.event(json!({ "event": "entry", "rel": target.rel, "data": make_record() }));
+        }
+        if want_report {
+            report_lines.push_str(&make_record().to_string());
+            report_lines.push('\n');
+        }
     }
 
     if let Some(report) = &settings.report {

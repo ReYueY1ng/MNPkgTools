@@ -527,19 +527,19 @@ pub fn decode_texture(data: &[u8]) -> Option<Vec<u8>> {
 
 // ── helpers ───────────────────────────────────────────────────────────────
 
-/// Vertically flip a row-major pixel buffer (bottom-up source -> top-down).
+/// Vertically flip a row-major pixel buffer in place (bottom-up source -> top-down).
 fn flip_rows_bytes(data: &mut [u8], width: usize, bpp: usize) {
     let row = width * bpp;
     if row == 0 || data.len() < row {
         return;
     }
     let nrows = data.len() / row;
-    let mut out = vec![0u8; data.len()];
-    for y in 0..nrows {
-        let src = (nrows - 1 - y) * row;
-        out[y * row..y * row + row].copy_from_slice(&data[src..src + row]);
+    for y in 0..nrows / 2 {
+        let top = y * row;
+        let bottom = (nrows - 1 - y) * row;
+        let (head, tail) = data.split_at_mut(bottom);
+        head[top..top + row].swap_with_slice(&mut tail[..row]);
     }
-    data.copy_from_slice(&out);
 }
 
 /// Tile of each cube face on a 4×3 cross canvas, indexed by the stream's face
@@ -600,11 +600,23 @@ fn cubemap_png(faces: &[Vec<u8>], w: usize, h: usize, opts: DecodeOptions) -> Op
 }
 
 /// One RGBAHalf face (base level) → top-down RGBA bytes.
+///
+/// Both the half→float conversion and the gamma curve are folded into a
+/// 65536-entry lookup table: an HDR cubemap otherwise spends millions of
+/// `powf` calls in this loop.
 fn decode_rgba_half_face(face: &[u8], w: usize, h: usize) -> Vec<u8> {
+    static LUT: std::sync::OnceLock<[u8; 65536]> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut table = [0u8; 65536];
+        for (bits, slot) in table.iter_mut().enumerate() {
+            let v = half_to_f32(bits as u16);
+            *slot = (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
+        }
+        table
+    });
     let mut rgba = vec![0u8; w * h * 4];
     for (i, half) in face[..w * h * 8].as_chunks::<2>().0.iter().enumerate() {
-        let v = half_to_f32(u16::from_le_bytes(*half));
-        rgba[i] = (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
+        rgba[i] = lut[u16::from_le_bytes(*half) as usize];
     }
     flip_rows_bytes(&mut rgba, w, 4);
     rgba

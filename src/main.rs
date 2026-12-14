@@ -647,8 +647,8 @@ fn cmd_dump_index(pkg_path: &str, output: &str, rep: &Reporter) -> Result<()> {
     pkg.open().context("Failed to open pkg")?;
     pkg.read_header(&rep.silenced())
         .context("Failed to read header")?;
-    pkg.read_and_parse_index()
-        .context("Failed to parse index")?;
+    // dump-index only needs the raw index bytes; parsing the index first would
+    // read and decompress it twice.
     let bytes = pkg
         .dump_index(Path::new(output))
         .context("Failed to dump index")?;

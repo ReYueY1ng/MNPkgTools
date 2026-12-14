@@ -18,6 +18,7 @@
 //! Per-entry index fields that are not fully understood (`hash16`, `hash2`,
 //! `flags`, block `extra`) are captured verbatim in [`EntryRecord`] so that
 //! repacking can write them back unchanged.
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -57,9 +58,11 @@ pub struct EntryRecord {
 }
 
 fn hex16(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(32);
     for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
     }
     s
 }
@@ -227,7 +230,10 @@ fn read_entry_from(
         file.seek(SeekFrom::Start(uncomp_off as u64))?;
         let mut data = vec![0u8; uncomp_size as usize];
         file.read_exact(&mut data)?;
-        if uncomp_size >= 4 {
+        // Only a flagged entry is `[4B size][LZ4]`; probing every raw payload
+        // wastes a decompression attempt per entry and can misread data whose
+        // first four bytes happen to look like a size.
+        if entry.compressed && uncomp_size >= 4 {
             let dsz = (&data[..4]).read_u32::<LittleEndian>()? as usize;
             if dsz > 0 && dsz <= 64 * 1024 * 1024 && uncomp_size - 4 >= 8 {
                 if let Ok(out) = lz4_flex::decompress(&data[4..], dsz) {
@@ -377,8 +383,10 @@ fn extract_entry(
                 warning = Some(format!("{i} ({name}): empty extraction"));
             }
             Ok((data, _)) => {
-                let final_data = if settings.raw {
-                    data
+                // Keep borrowed payloads borrowed: stripping the container header
+                // must not memmove the whole entry just to write a suffix of it.
+                let final_data: Cow<'_, [u8]> = if settings.raw {
+                    Cow::Borrowed(&data)
                 } else {
                     match parse_container(&data) {
                         Some((hdr_size, _pay_size, meta)) => {
@@ -394,7 +402,7 @@ fn extract_entry(
                                         if tex.opaque_zero_alpha {
                                             counters.zero_alpha_opaque = 1;
                                         }
-                                        tex.png
+                                        Cow::Owned(tex.png)
                                     }
                                     Err(skip) => {
                                         stored = Stored::Stripped;
@@ -404,15 +412,15 @@ fn extract_entry(
                                                 "{i} ({name}): {skip} - wrote the stripped payload"
                                             ));
                                         }
-                                        strip_header(data, hdr_size)
+                                        Cow::Borrowed(&data[hdr_size..])
                                     }
                                 }
                             } else {
                                 stored = Stored::Stripped;
-                                strip_header(data, hdr_size)
+                                Cow::Borrowed(&data[hdr_size..])
                             }
                         }
-                        None => data,
+                        None => Cow::Borrowed(&data),
                     }
                 };
 
@@ -507,6 +515,12 @@ impl PkgFile {
 
     pub fn close(&mut self) {
         self.file = None;
+    }
+
+    /// Replace the decoded-block cache limit (used by verification, which only
+    /// needs the current block and should not retain a whole archive).
+    pub fn set_cache_limit(&mut self, bytes: usize) {
+        self.block_cache = BlockCache::new(bytes.max(1));
     }
 
     pub fn layout(&self) -> Option<Layout> {
@@ -1578,30 +1592,16 @@ fn write_entry(target: &Path, data: &[u8]) -> std::io::Result<()> {
     fs::write(target, data)
 }
 
-/// Drop a container header without allocating a second buffer.
-fn strip_header(mut data: Vec<u8>, hdr_size: usize) -> Vec<u8> {
-    let n = hdr_size.min(data.len());
-    data.drain(..n);
-    data
-}
-
+/// True when a name looks like an image, by extension.
 fn is_image_name(name: &str) -> bool {
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "bmp"
-            | "webp"
-            | "tga"
-            | "dds"
-            | "ktx"
-            | "pvr"
-            | "astc"
-            | "hdr"
-    )
+    let ext = name.rsplit('.').next().unwrap_or("");
+    const IMAGE_EXTS: [&str; 12] = [
+        "png", "jpg", "jpeg", "gif", "bmp", "webp", "tga", "dds", "ktx", "pvr", "astc",
+        "hdr",
+    ];
+    IMAGE_EXTS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
 }
 
 fn read_u32_le(idx: &[u8], off: &mut usize) -> Result<u32> {

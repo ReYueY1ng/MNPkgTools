@@ -17,9 +17,12 @@
 //!   * `flags` bit 0 is rewritten to say whether the payload really is
 //!     `[4B size][LZ4]`; every other flag bit is preserved from the manifest.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
+use std::thread::JoinHandle;
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -43,6 +46,9 @@ pub const DEFAULT_PKG_TYPE: u32 = 9;
 const MAX_LZ4_PAYLOAD: usize = 64 * 1024 * 1024;
 /// Wrapping tiny payloads in a 4-byte header is never worth it.
 const MIN_COMPRESS_LEN: usize = 64;
+/// Below this much payload, LZ4 compression is cheap enough that waking a
+/// worker pool costs more than it saves (measured on a 384 MiB wrapped archive).
+const PARALLEL_PACK_MIN_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct PackSettings {
@@ -201,56 +207,175 @@ struct Built {
     resized: usize,
 }
 
+/// A fixed set of compressor workers shared by one pack run. Blocks are sent
+/// to per-worker queues and returned with their original bytes, so the writer
+/// can decide `compressed < raw` in submission order without keeping a second
+/// copy. At most `jobs * 8` blocks are in flight.
+struct BlockCompressor {
+    workers: Vec<JoinHandle<()>>,
+    job_txs: Vec<Option<SyncSender<(usize, Vec<u8>)>>>,
+    res_rx: Receiver<(usize, Vec<u8>, Option<Vec<u8>>)>,
+    ready: BTreeMap<usize, (Vec<u8>, Option<Vec<u8>>)>,
+    next_in: usize,
+    next_out: usize,
+    received: usize,
+    window: usize,
+}
+
+impl BlockCompressor {
+    fn new(jobs: usize, compress: bool) -> Self {
+        let per_worker = 8usize;
+        let mut workers = Vec::with_capacity(jobs);
+        let mut job_txs = Vec::with_capacity(jobs);
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        for _ in 0..jobs {
+            let (job_tx, job_rx) = sync_channel::<(usize, Vec<u8>)>(per_worker);
+            let res_tx = res_tx.clone();
+            workers.push(std::thread::spawn(move || {
+                while let Ok((seq, block)) = job_rx.recv() {
+                    let compressed = compress.then(|| lz4_flex::compress(&block));
+                    if res_tx.send((seq, block, compressed)).is_err() {
+                        break;
+                    }
+                }
+            }));
+            job_txs.push(Some(job_tx));
+        }
+        Self {
+            workers,
+            job_txs,
+            res_rx,
+            ready: BTreeMap::new(),
+            next_in: 0,
+            next_out: 0,
+            received: 0,
+            window: (jobs * per_worker).max(1),
+        }
+    }
+
+    fn submit(&mut self, block: Vec<u8>) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+        let seq = self.next_in;
+        let tx = self
+            .job_txs
+            .get(seq % self.job_txs.len())
+            .and_then(|tx| tx.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("block compressor is closed"))?;
+        tx.send((seq, block))
+            .map_err(|_| anyhow::anyhow!("block compression worker stopped"))?;
+        self.next_in += 1;
+        let mut out = Vec::new();
+        while self.next_in - self.next_out >= self.window {
+            self.receive_one()?;
+            out.extend(self.pop_ready());
+        }
+        out.extend(self.take_ready());
+        Ok(out)
+    }
+
+    fn receive_one(&mut self) -> Result<()> {
+        match self.res_rx.recv() {
+            Ok((seq, block, compressed)) => {
+                self.ready.insert(seq, (block, compressed));
+                self.received += 1;
+                Ok(())
+            }
+            Err(_) => bail!("block compression worker stopped"),
+        }
+    }
+
+    fn pop_ready(&mut self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        while let Some(item) = self.ready.remove(&self.next_out) {
+            self.next_out += 1;
+            out.push(item);
+        }
+        out
+    }
+
+    fn take_ready(&mut self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        loop {
+            match self.res_rx.try_recv() {
+                Ok((seq, block, compressed)) => {
+                    self.ready.insert(seq, (block, compressed));
+                    self.received += 1;
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        self.pop_ready()
+    }
+
+    fn finish(mut self) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+        self.job_txs.clear();
+        while self.received < self.next_in {
+            self.receive_one()?;
+        }
+        let out = self.take_ready();
+        for worker in self.workers.drain(..) {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("block compression worker panicked"))?;
+        }
+        Ok(out)
+    }
+}
+
 /// Block store: append payload bytes to a `block_size` window and hand full
 /// windows to a small parallel compressor instead of holding the whole archive
 /// in memory.
 struct BlockSink<'a, W: Write> {
     out: &'a mut W,
     compress: bool,
-    jobs: usize,
-    pending: Vec<Vec<u8>>,
+    compressor: Option<BlockCompressor>,
     blocks: Vec<(u32, u32)>,
     written: u64,
 }
 
 impl<'a, W: Write> BlockSink<'a, W> {
-    fn new(out: &'a mut W, compress: bool, jobs: usize) -> Self {
+    fn new(out: &'a mut W, compress: bool, jobs: usize, parallel: bool) -> Self {
+        let compressor = (compress && parallel).then(|| BlockCompressor::new(jobs, compress));
         Self {
             out,
             compress,
-            jobs: jobs.max(1),
-            pending: Vec::new(),
+            compressor,
             blocks: Vec::new(),
             written: 0,
         }
     }
 
     fn push(&mut self, block: Vec<u8>) -> Result<()> {
-        self.pending.push(block);
-        if self.pending.len() >= self.jobs * 2 {
-            self.flush()?;
+        if let Some(compressor) = &mut self.compressor {
+            for (block, compressed) in compressor.submit(block)? {
+                self.emit(block, compressed)?;
+            }
+        } else {
+            let compressed = self.compress.then(|| lz4_flex::compress(&block));
+            self.emit(block, compressed)?;
         }
         Ok(())
     }
 
+    /// Drain the remaining results and stop the workers.
     fn flush(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
+        if let Some(compressor) = self.compressor.take() {
+            for (block, compressed) in compressor.finish()? {
+                self.emit(block, compressed)?;
+            }
         }
-        let raw = std::mem::take(&mut self.pending);
-        let compressed = compress_batch(&raw, self.compress, self.jobs);
-        for (block, comp) in raw.iter().zip(compressed) {
-            match comp {
-                Some(c) if c.len() < block.len() => {
-                    self.out.write_all(&c)?;
-                    self.blocks.push((block.len() as u32, c.len() as u32));
-                    self.written += c.len() as u64;
-                }
-                _ => {
-                    self.out.write_all(block)?;
-                    self.blocks.push((block.len() as u32, block.len() as u32));
-                    self.written += block.len() as u64;
-                }
+        Ok(())
+    }
+
+    fn emit(&mut self, block: Vec<u8>, compressed: Option<Vec<u8>>) -> Result<()> {
+        match compressed {
+            Some(c) if c.len() < block.len() => {
+                self.out.write_all(&c)?;
+                self.blocks.push((block.len() as u32, c.len() as u32));
+                self.written += c.len() as u64;
+            }
+            _ => {
+                self.out.write_all(&block)?;
+                self.blocks.push((block.len() as u32, block.len() as u32));
+                self.written += block.len() as u64;
             }
         }
         Ok(())
@@ -278,7 +403,14 @@ fn write_block<W: Write>(
         bail!("--block-size must be greater than 0");
     }
 
-    let mut sink = BlockSink::new(out, settings.compress, settings.jobs);
+    let mut sink = BlockSink::new(
+        out,
+        settings.compress,
+        settings.jobs,
+        settings.jobs > 1
+            && manifest.entries.iter().map(|e| e.size).sum::<u64>()
+                >= PARALLEL_PACK_MIN_BYTES,
+    );
     let mut offsets: Vec<(u32, u32)> = Vec::with_capacity(n);
     let mut compressed = Vec::with_capacity(n);
     let mut pos: u64 = 16;
@@ -732,6 +864,9 @@ fn verify_output(
 ) -> Result<()> {
     let mut pkg = crate::pkg::PkgFile::new(output);
     pkg.open()?;
+    // Sequential verification only needs the block being read; keeping the
+    // default 512 MiB cache made peak RSS sixteen times the pack itself.
+    pkg.set_cache_limit(4 * 1024 * 1024);
     let quiet = rep.silenced();
     pkg.read_header(&quiet)?;
     pkg.read_and_parse_index()
@@ -935,10 +1070,7 @@ pub fn pack(
             pkg_version,
             pkg_type
         ));
-        match serde_json::to_string_pretty(&manifest)
-            .map_err(anyhow::Error::from)
-            .and_then(|text| fs::write(&manifest_path, text).map_err(anyhow::Error::from))
-        {
+        match manifest.write_to_path(&manifest_path) {
             Ok(()) => rep.line(format!("[+] wrote {}", manifest_path.display())),
             Err(e) => rep.warn(format!(
                 "could not write {} (continuing in memory): {e}",
@@ -1124,4 +1256,38 @@ pub fn pack(
         stats.resized
     ));
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_blocks(parallel: bool) -> (Vec<u8>, Vec<(u32, u32)>, u64) {
+        let payloads = vec![
+            vec![b'A'; 200_000],
+            (0..200_000u32)
+                .map(|i| i.wrapping_mul(2654435761) as u8)
+                .collect(),
+            vec![0u8; 1],
+        ];
+        let mut out = Vec::new();
+        let (blocks, written) = {
+            let mut sink = BlockSink::new(&mut out, true, 4, parallel);
+            for payload in &payloads {
+                sink.push(payload.clone()).unwrap();
+            }
+            sink.flush().unwrap();
+            (sink.blocks.clone(), sink.written)
+        };
+        (out, blocks, written)
+    }
+
+    #[test]
+    fn parallel_block_sink_is_byte_identical_to_serial() {
+        let serial = write_blocks(false);
+        let parallel = write_blocks(true);
+        assert_eq!(serial.0, parallel.0, "compressed data differs");
+        assert_eq!(serial.1, parallel.1, "block table differs");
+        assert_eq!(serial.2, parallel.2, "written length differs");
+    }
 }

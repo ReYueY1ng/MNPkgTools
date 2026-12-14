@@ -175,6 +175,84 @@ fn block_roundtrip() {
 }
 
 #[test]
+fn block_pack_parallel_jobs_is_byte_identical() {
+    let tmp = TempDir::new("block-jobs");
+    let input = tmp.path().join("in");
+    fs::create_dir_all(&input).unwrap();
+    let mut payloads = payloads();
+    payloads.push((
+        "assets/big.bin".to_string(),
+        (0..1_000_000u32)
+            .map(|i| (i.wrapping_mul(31) % 251) as u8)
+            .collect(),
+    ));
+    write_extraction(&input, &payloads, Layout::Block, &[]);
+
+    let rep = Reporter::new(true);
+    let one = tmp.path().join("one.pkg");
+    let many = tmp.path().join("many.pkg");
+    pack(
+        &input,
+        &one,
+        &PackSettings {
+            jobs: 1,
+            ..Default::default()
+        },
+        &rep,
+    )
+    .unwrap();
+    pack(
+        &input,
+        &many,
+        &PackSettings {
+            jobs: 4,
+            ..Default::default()
+        },
+        &rep,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&one).unwrap(), fs::read(&many).unwrap());
+}
+
+#[test]
+fn direct_raw_payload_that_looks_lz4_is_not_unwrapped() {
+    let tmp = TempDir::new("direct-flag");
+    let input = tmp.path().join("in");
+    fs::create_dir_all(&input).unwrap();
+
+    let inner = b"this is the inner payload, not the stored one, and it repeats. ".repeat(8);
+    let mut payload = (inner.len() as u32).to_le_bytes().to_vec();
+    payload.extend_from_slice(&lz4_flex::compress(&inner));
+    let payloads = vec![("raw/looks-compressed.bin".to_string(), payload.clone())];
+    write_extraction(&input, &payloads, Layout::Direct28, &[]);
+
+    let out = tmp.path().join("raw.pkg");
+    let rep = Reporter::new(true);
+    pack(
+        &input,
+        &out,
+        &PackSettings {
+            compress: false,
+            ..Default::default()
+        },
+        &rep,
+    )
+    .unwrap();
+
+    let mut pkg = PkgFile::new(&out);
+    pkg.open().unwrap();
+    pkg.read_header(&rep).unwrap();
+    pkg.read_and_parse_index().unwrap();
+    assert_eq!(pkg.layout(), Some(Layout::Direct28));
+    assert!(!pkg.files[0].compressed, "the fixture must store a raw entry");
+    assert_eq!(
+        pkg.extract_file(0).unwrap(),
+        payload,
+        "a raw direct payload must not be probed as LZ4"
+    );
+}
+
+#[test]
 fn block_roundtrip_with_sec1_entries() {
     roundtrip("block-sec1", Layout::Block, &[1, 3]);
 }
@@ -301,6 +379,7 @@ fn walk(root: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+#[cfg(unix)]
 fn extraction_refuses_to_follow_symlinks() {
     let tmp = TempDir::new("symlink");
     let input = tmp.path().join("in");

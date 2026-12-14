@@ -7,6 +7,7 @@
 //! restores names and order exactly.
 
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -224,10 +225,28 @@ impl Manifest {
 
     pub fn write_to(&self, dir: &Path) -> Result<PathBuf> {
         let file = Self::path_in(dir);
-        let text = serde_json::to_string_pretty(self)?;
-        fs::write(&file, text)
-            .with_context(|| format!("failed to write manifest {}", file.display()))?;
+        self.write_to_path(&file)?;
         Ok(file)
+    }
+
+    /// Write the manifest to an explicit path, streaming the pretty JSON instead
+    /// of building a second whole-document string in memory.
+    pub fn write_to_path(&self, file: &Path) -> Result<()> {
+        if let Some(parent) = file.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+        }
+        let handle = fs::File::create(file)
+            .with_context(|| format!("failed to create manifest {}", file.display()))?;
+        let mut writer = BufWriter::new(handle);
+        serde_json::to_writer_pretty(&mut writer, self)
+            .with_context(|| format!("failed to write manifest {}", file.display()))?;
+        writer
+            .flush()
+            .with_context(|| format!("failed to flush manifest {}", file.display()))?;
+        Ok(())
     }
 
     /// Entries that were written to disk in a repackable way.
