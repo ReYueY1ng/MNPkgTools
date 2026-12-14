@@ -83,7 +83,8 @@ jobs:
         with:
           key: android-${{ matrix.abi }}
 
-      - uses: taiki-e/install-action@cargo-ndk
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       - name: Build
         run: cargo ndk -t ${{ matrix.abi }} -o dist build --release
