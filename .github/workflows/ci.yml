@@ -62,10 +62,13 @@ jobs:
         include:
           - abi: arm64-v8a
             target: aarch64-linux-android
+            clang: aarch64-linux-android21-clang
           - abi: armeabi-v7a
             target: armv7-linux-androideabi
+            clang: armv7a-linux-androideabi21-clang
           - abi: x86_64
             target: x86_64-linux-android
+            clang: x86_64-linux-android21-clang
     steps:
       - uses: actions/checkout@v4
 
@@ -83,14 +86,26 @@ jobs:
         with:
           key: android-${{ matrix.abi }}
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
       - name: Build
-        run: cargo ndk -t ${{ matrix.abi }} -o dist build --release
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          TRIPLE="${{ matrix.target }}"
+          TARGET_ENV="${TRIPLE//-/_}"
+          CLANG="$TOOLCHAIN/${{ matrix.clang }}"
+          export "CARGO_TARGET_${TARGET_ENV^^}_LINKER=$CLANG"
+          export "CC_${TARGET_ENV}=$CLANG"
+          export "AR_${TARGET_ENV}=$TOOLCHAIN/llvm-ar"
+          export "RANLIB_${TARGET_ENV}=$TOOLCHAIN/llvm-ranlib"
+          env "CC_${TRIPLE}=$CLANG" \
+              "AR_${TRIPLE}=$TOOLCHAIN/llvm-ar" \
+              "RANLIB_${TRIPLE}=$TOOLCHAIN/llvm-ranlib" \
+              cargo build --release --target "$TRIPLE"
 
       - name: Package
         run: |
+          mkdir -p "dist/${{ matrix.abi }}"
+          cp "target/${{ matrix.target }}/release/mnpkgtools" "dist/${{ matrix.abi }}/mnpkgtools"
           cd "dist/${{ matrix.abi }}"
           zip -r "../mnpkgtools-android-${{ matrix.abi }}.zip" mnpkgtools
 
